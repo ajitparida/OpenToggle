@@ -15,6 +15,8 @@ import {
   X,
 } from 'lucide-react';
 import React, {
+  Suspense,
+  lazy,
   useCallback,
   useDeferredValue,
   useEffect,
@@ -26,12 +28,15 @@ import { useWorkspace } from '../context/WorkspaceContext';
 import type { Environment, FeatureFlag } from '../types/launchdarkly';
 import { normalizeHexColor, slugifyKey } from '../utils/formatters';
 import { buildFlagsCacheKey, queryCache } from '../utils/queryCache';
-import { ChangeHistoryDrawer } from './AuditLogView';
 import {
   type FlagRowHandlers,
   MemoizedDesktopFlagRow,
   MemoizedMobileFlagCard,
 } from './FlagListItem';
+
+const ChangeHistoryDrawer = lazy(() =>
+  import('./AuditLogView').then((m) => ({ default: m.ChangeHistoryDrawer }))
+);
 
 interface FlagsListViewProps {
   onOpenCreateFlag: () => void;
@@ -1357,13 +1362,17 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
       )}
 
       {/* Flag-Scoped Change History Slide-Over Drawer */}
-      <ChangeHistoryDrawer
-        open={Boolean(historyFlagKey)}
-        onClose={() => setHistoryFlagKey(null)}
-        projectKey={activeProjectKey}
-        envKey="all"
-        flagKey={historyFlagKey || undefined}
-      />
+      {historyFlagKey && (
+        <Suspense fallback={null}>
+          <ChangeHistoryDrawer
+            open={Boolean(historyFlagKey)}
+            onClose={() => setHistoryFlagKey(null)}
+            projectKey={activeProjectKey}
+            envKey="all"
+            flagKey={historyFlagKey}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

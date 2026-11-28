@@ -15,7 +15,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { FeatureFlag } from '../types/launchdarkly';
 import { formatRelativeTime, getInitials } from '../utils/formatters';
@@ -24,10 +24,16 @@ import {
   buildFlagsCacheKey,
   queryCache,
 } from '../utils/queryCache';
-import { AuditLogView, ChangeHistoryDrawer } from './AuditLogView';
 import { FlagSettingsTab } from './FlagSettingsTab';
 import { FlagTargetingTab } from './FlagTargetingTab';
 import { FlagVariationsTab } from './FlagVariationsTab';
+
+const AuditLogView = lazy(() =>
+  import('./AuditLogView').then((m) => ({ default: m.AuditLogView }))
+);
+const ChangeHistoryDrawer = lazy(() =>
+  import('./AuditLogView').then((m) => ({ default: m.ChangeHistoryDrawer }))
+);
 
 type FlagTab = 'targeting' | 'variations' | 'settings' | 'history';
 
@@ -512,12 +518,20 @@ export function FlagDetailView() {
             />
           )}
           {activeTab === 'history' && (
-            <AuditLogView
-              initialResource="flag"
-              initialProjectKey={activeProjectKey}
-              initialEnvKey={activeEnvKey}
-              initialFlagKey={flag.key}
-            />
+            <Suspense
+              fallback={
+                <div className="py-12 text-center text-xs text-slate-400">
+                  Loading flag history…
+                </div>
+              }
+            >
+              <AuditLogView
+                initialResource="flag"
+                initialProjectKey={activeProjectKey}
+                initialEnvKey={activeEnvKey}
+                initialFlagKey={flag.key}
+              />
+            </Suspense>
           )}
         </div>
       </div>
@@ -979,13 +993,17 @@ export function FlagDetailView() {
       )}
 
       {/* Slide-Over Change History Drawer triggered by Inspector Clock Icon */}
-      <ChangeHistoryDrawer
-        open={historyDrawerOpen}
-        onClose={() => setHistoryDrawerOpen(false)}
-        projectKey={activeProjectKey}
-        envKey={activeEnvKey}
-        flagKey={flag.key}
-      />
+      {historyDrawerOpen && (
+        <Suspense fallback={null}>
+          <ChangeHistoryDrawer
+            open={historyDrawerOpen}
+            onClose={() => setHistoryDrawerOpen(false)}
+            projectKey={activeProjectKey}
+            envKey={activeEnvKey}
+            flagKey={flag.key}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
