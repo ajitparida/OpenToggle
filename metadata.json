@@ -1,0 +1,8 @@
+{
+  "name": "LaunchDarkly Feature Management Console",
+  "description": "Full-featured React clone of LaunchDarkly's feature management platform with live REST API v2 integration, interactive sandbox mode, multi-environment targeting rules, segments, contexts, and audit logs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

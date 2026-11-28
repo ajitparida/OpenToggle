@@ -1,0 +1,761 @@
+import type {
+  AuditLogEntry,
+  CallerIdentity,
+  ContextInstance,
+  CreateEnvironmentInput,
+  CreateFlagInput,
+  CreateProjectInput,
+  CreateSegmentInput,
+  Environment,
+  FeatureFlag,
+  JsonPatchOp,
+  LDRegion,
+  Project,
+  RateLimitInfo,
+  Segment,
+  SemanticPatchInstruction,
+  WorkspaceMode,
+} from '../types/launchdarkly';
+import { sandboxEngine } from './sandboxEngine';
+
+export interface LDClientConfig {
+  mode: WorkspaceMode;
+  apiKey: string;
+  region: LDRegion;
+  onRateLimit?: (info: RateLimitInfo) => void;
+}
+
+export class LaunchDarklyApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'LaunchDarklyApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export class LaunchDarklyClient {
+  private config: LDClientConfig;
+
+  constructor(config: LDClientConfig) {
+    this.config = config;
+  }
+
+  updateConfig(config: LDClientConfig) {
+    this.config = config;
+  }
+
+  private async liveFetch<T>(
+    path: string,
+    options?: {
+      method?: string;
+      body?: unknown;
+      contentType?: string;
+      beta?: boolean;
+    }
+  ): Promise<T> {
+    const headers: Record<string, string> = {
+      'X-LD-API-Key': this.config.apiKey,
+      'X-LD-Region': this.config.region,
+    };
+
+    if (options?.contentType) {
+      headers['Content-Type'] = options.contentType;
+    } else if (options?.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+
+    if (options?.beta) {
+      headers['X-LD-Beta'] = 'true';
+    }
+
+    const res = await fetch(`/api/ld${path}`, {
+      method: options?.method || 'GET',
+      headers,
+      body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+
+    const routeRem = res.headers.get('x-ratelimit-route-remaining');
+    const globalRem = res.headers.get('x-ratelimit-global-remaining');
+    const resetAt = res.headers.get('x-ratelimit-reset');
+    if (this.config.onRateLimit && (routeRem || globalRem)) {
+      this.config.onRateLimit({
+        routeRemaining: routeRem ? Number(routeRem) : undefined,
+        globalRemaining: globalRem ? Number(globalRem) : undefined,
+        resetAt: resetAt ? Number(resetAt) : undefined,
+      });
+    }
+
+    if (res.status === 204) {
+      return undefined as T;
+    }
+
+    const text = await res.text();
+    let data: unknown = undefined;
+    try {
+      data = text ? JSON.parse(text) : undefined;
+    } catch {
+      data = { message: text };
+    }
+
+    if (!res.ok) {
+      const errObj = (data && typeof data === 'object' ? data : {}) as {
+        message?: string;
+        code?: string;
+      };
+      const defaultMsg =
+        res.status === 401
+          ? 'Invalid or expired LaunchDarkly Access Token. Verify your Personal or Service Access Token.'
+          : res.status === 403
+            ? 'Your API token does not have permission for this LaunchDarkly resource.'
+            : res.status === 429
+              ? 'LaunchDarkly API rate limit exceeded. Please wait a moment and retry.'
+              : `LaunchDarkly API error (${res.status})`;
+      throw new LaunchDarklyApiError(errObj.message || defaultMsg, res.status, errObj.code);
+    }
+
+    return data as T;
+  }
+
+  // ---- Authentication / Caller Identity ----
+  async verifyCredentials(apiKey: string, region: LDRegion): Promise<CallerIdentity> {
+    const tempClient = new LaunchDarklyClient({ mode: 'live', apiKey, region });
+    try {
+      const identity = await tempClient.liveFetch<CallerIdentity>('/caller-identity');
+      if (identity.memberId) {
+        try {
+          const member = await tempClient.liveFetch<{
+            email?: string;
+            firstName?: string;
+            lastName?: string;
+            role?: string;
+          }>(`/members/${encodeURIComponent(identity.memberId)}`);
+          return { ...identity, ...member };
+        } catch {
+          return identity;
+        }
+      }
+      return identity;
+    } catch (err) {
+      // Some restricted tokens cannot read /caller-identity; fallback to /projects?limit=1
+      if (err instanceof LaunchDarklyApiError && (err.status === 403 || err.status === 404)) {
+        await tempClient.liveFetch('/projects?limit=1');
+        return { tokenName: 'Scoped API Token', role: 'custom' };
+      }
+      throw err;
+    }
+  }
+
+  private stripApiV2Prefix(href: string): string {
+    try {
+      if (href.startsWith('http://') || href.startsWith('https://')) {
+        const u = new URL(href);
+        const pathAndSearch = `${u.pathname}${u.search}`;
+        return pathAndSearch.replace(/^\/api\/v2/, '') || '/';
+      }
+    } catch {
+      // fall through
+    }
+    return href.replace(/^\/api\/v2/, '') || '/';
+  }
+
+  // ---- Projects & Environments ----
+  async listProjects(): Promise<Project[]> {
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.getProjects();
+    }
+    type RawProject = Omit<Project, 'environments'> & {
+      environments?: Environment[] | { items: Environment[]; _links?: { next?: { href: string } } };
+    };
+    type PaginatedProjects = {
+      items?: RawProject[];
+      _links?: { next?: { href: string } };
+    };
+
+    const rawProjects: RawProject[] = [];
+    let nextPath: string | null = '/projects?expand=environments&limit=50';
+    let pages = 0;
+
+    while (nextPath && pages < 10) {
+      pages += 1;
+      const res: PaginatedProjects = await this.liveFetch<PaginatedProjects>(nextPath);
+      rawProjects.push(...(res.items || []));
+      nextPath = res._links?.next?.href ? this.stripApiV2Prefix(res._links.next.href) : null;
+    }
+
+    const normalized: Project[] = [];
+    const seenKeys = new Set<string>();
+    for (const raw of rawProjects) {
+      if (seenKeys.has(raw.key)) continue;
+      seenKeys.add(raw.key);
+
+      let envs: Environment[] = [];
+      let envNextPath: string | null = null;
+      if (Array.isArray(raw.environments)) {
+        envs = raw.environments;
+      } else if (raw.environments && Array.isArray(raw.environments.items)) {
+        envs = [...raw.environments.items];
+        if (raw.environments._links?.next?.href) {
+          envNextPath = this.stripApiV2Prefix(raw.environments._links.next.href);
+        }
+      } else {
+        envNextPath = `/projects/${encodeURIComponent(raw.key)}/environments?limit=50`;
+      }
+
+      let envPages = 0;
+      while (envNextPath && envPages < 10) {
+        envPages += 1;
+        try {
+          const envRes: { items?: Environment[]; _links?: { next?: { href: string } } } =
+            await this.liveFetch(envNextPath);
+          envs.push(...(envRes.items || []));
+          envNextPath = envRes._links?.next?.href
+            ? this.stripApiV2Prefix(envRes._links.next.href)
+            : null;
+        } catch {
+          break;
+        }
+      }
+
+      normalized.push({ ...raw, tags: raw.tags || [], environments: envs });
+    }
+    return normalized;
+  }
+
+  async createProject(input: CreateProjectInput): Promise<Project> {
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.createProject(input);
+    }
+    type RawProject = Omit<Project, 'environments'> & {
+      environments?: Environment[] | { items: Environment[] };
+    };
+    const created = await this.liveFetch<RawProject>('/projects', { method: 'POST', body: input });
+    const envs = Array.isArray(created.environments)
+      ? created.environments
+      : created.environments && 'items' in created.environments
+        ? created.environments.items
+        : [];
+    return { ...created, tags: created.tags || [], environments: envs };
+  }
+
+  async patchProject(projectKey: string, patch: JsonPatchOp[], comment?: string): Promise<Project> {
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.patchProject(projectKey, patch, comment);
+    }
+    type RawProject = Omit<Project, 'environments'> & {
+      environments?: Environment[] | { items: Environment[] };
+    };
+    const updated = await this.liveFetch<RawProject>(
+      `/projects/${encodeURIComponent(projectKey)}`,
+      { method: 'PATCH', body: patch }
+    );
+    const envs = Array.isArray(updated.environments)
+      ? updated.environments
+      : updated.environments && 'items' in updated.environments
+        ? updated.environments.items
+        : [];
+    return { ...updated, tags: updated.tags || [], environments: envs };
+  }
+
+  async deleteProject(projectKey: string): Promise<void> {
+    if (this.config.mode === 'sandbox') {
+      sandboxEngine.deleteProject(projectKey);
+      return;
+    }
+    await this.liveFetch(`/projects/${encodeURIComponent(projectKey)}`, { method: 'DELETE' });
+  }
+
+  async createEnvironment(projectKey: string, input: CreateEnvironmentInput): Promise<Environment> {
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.createEnvironment(projectKey, input);
+    }
+    return this.liveFetch<Environment>(
+      `/projects/${encodeURIComponent(projectKey)}/environments`,
+      { method: 'POST', body: input }
+    );
+  }
+
+  async patchEnvironment(
+    projectKey: string,
+    envKey: string,
+    patch: JsonPatchOp[],
+    comment?: string
+  ): Promise<Environment> {
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.patchEnvironment(projectKey, envKey, patch, comment);
+    }
+    return this.liveFetch<Environment>(
+      `/projects/${encodeURIComponent(projectKey)}/environments/${encodeURIComponent(envKey)}`,
+      { method: 'PATCH', body: patch }
+    );
+  }
+
+  async rotateEnvironmentKey(
+    projectKey: string,
+    envKey: string,
+    keyType: 'apiKey' | 'mobileKey'
+  ): Promise<Environment> {
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.rotateEnvironmentKey(projectKey, envKey, keyType);
+    }
+    const endpoint = keyType === 'apiKey' ? 'apiKey' : 'mobileKey';
+    return this.liveFetch<Environment>(
+      `/projects/${encodeURIComponent(projectKey)}/environments/${encodeURIComponent(envKey)}/${endpoint}`,
+      { method: 'POST' }
+    );
+  }
+
+  async deleteEnvironment(projectKey: string, envKey: string): Promise<void> {
+    if (this.config.mode === 'sandbox') {
+      sandboxEngine.deleteEnvironment(projectKey, envKey);
+      return;
+    }
+    await this.liveFetch(
+      `/projects/${encodeURIComponent(projectKey)}/environments/${encodeURIComponent(envKey)}`,
+      { method: 'DELETE' }
+    );
+  }
+
+  // ---- Feature Flags ----
+  async listFlags(
+    projectKey: string,
+    envKeys?: string | string[],
+    options?: { archived?: boolean; summary?: boolean }
+  ): Promise<FeatureFlag[]> {
+    if (this.config.mode === 'sandbox') {
+      const all = sandboxEngine.getFlags(projectKey);
+      if (options?.archived === true) return all.filter((f) => f.archived);
+      if (options?.archived === false) return all.filter((f) => !f.archived);
+      return all;
+    }
+
+    type PaginatedFlags = {
+      items?: FeatureFlag[];
+      totalCount?: number;
+      _links?: { next?: { href: string } };
+    };
+
+    const pageSize = 100;
+    const query = new URLSearchParams({
+      summary: options?.summary ? '1' : '0',
+      limit: String(pageSize),
+    });
+
+    const normalizedEnvs = Array.isArray(envKeys)
+      ? envKeys.map((k) => k.trim()).filter(Boolean)
+      : envKeys && envKeys.trim()
+        ? [envKeys.trim()]
+        : [];
+    for (const env of normalizedEnvs) {
+      query.append('env', env);
+    }
+
+    if (options?.archived === true) {
+      query.set('filter', 'state:archived');
+    }
+
+    const collected: FeatureFlag[] = [];
+    const seen = new Set<string>();
+    let nextPath: string | null = `/flags/${encodeURIComponent(projectKey)}?${query.toString()}`;
+    let pageCount = 0;
+
+    while (nextPath && pageCount < 25) {
+      pageCount += 1;
+      const res: PaginatedFlags = await this.liveFetch<PaginatedFlags>(nextPath);
+      const batch = res.items || [];
+      for (const f of batch) {
+        if (seen.has(f.key)) continue;
+        seen.add(f.key);
+        collected.push({
+          ...f,
+          archived: Boolean(f.archived || options?.archived === true),
+          tags: f.tags || [],
+          variations: f.variations || [],
+          maintainer: f._maintainer || f.maintainer,
+          environments: f.environments || {},
+        });
+      }
+
+      if (res._links?.next?.href) {
+        const candidate = this.stripApiV2Prefix(res._links.next.href);
+        nextPath = candidate !== nextPath ? candidate : null;
+      } else if (
+        typeof res.totalCount === 'number' &&
+        collected.length < res.totalCount &&
+        batch.length > 0
+      ) {
+        const offsetQuery = new URLSearchParams(query);
+        offsetQuery.set('offset', String(collected.length));
+        nextPath = `/flags/${encodeURIComponent(projectKey)}?${offsetQuery.toString()}`;
+      } else {
+        nextPath = null;
+      }
+    }
+
+    return collected;
+  }
+
+  async getFlag(projectKey: string, flagKey: string): Promise<FeatureFlag> {
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.getFlag(projectKey, flagKey);
+    }
+    const flag = await this.liveFetch<FeatureFlag>(
+      `/flags/${encodeURIComponent(projectKey)}/${encodeURIComponent(flagKey)}`
+    );
+    return {
+      ...flag,
+      tags: flag.tags || [],
+      variations: flag.variations || [],
+      maintainer: flag._maintainer || flag.maintainer,
+      environments: flag.environments || {},
+    };
+  }
+
+  async createFlag(projectKey: string, input: CreateFlagInput): Promise<FeatureFlag> {
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.createFlag(projectKey, input);
+    }
+    return this.liveFetch<FeatureFlag>(`/flags/${encodeURIComponent(projectKey)}`, {
+      method: 'POST',
+      body: input,
+    });
+  }
+
+  async semanticPatchFlag(
+    projectKey: string,
+    flagKey: string,
+    environmentKey: string | undefined,
+    instructions: SemanticPatchInstruction[],
+    comment?: string
+  ): Promise<FeatureFlag> {
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.semanticPatchFlag(projectKey, flagKey, environmentKey, instructions, comment);
+    }
+
+    // Translate sandbox-friendly compound instructions to standard LD API v2 semantic patch or JSON patch when live
+    const payload: Record<string, unknown> = {
+      instructions,
+    };
+    if (environmentKey) payload.environmentKey = environmentKey;
+    if (comment && comment.trim()) payload.comment = comment.trim();
+
+    return this.liveFetch<FeatureFlag>(
+      `/flags/${encodeURIComponent(projectKey)}/${encodeURIComponent(flagKey)}`,
+      {
+        method: 'PATCH',
+        contentType: 'application/json; domain-model=launchdarkly.semanticpatch',
+        body: payload,
+      }
+    );
+  }
+
+  async jsonPatchFlag(
+    projectKey: string,
+    flagKey: string,
+    patch: JsonPatchOp[],
+    comment?: string
+  ): Promise<FeatureFlag> {
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.jsonPatchFlag(projectKey, flagKey, patch, comment);
+    }
+    return this.liveFetch<FeatureFlag>(
+      `/flags/${encodeURIComponent(projectKey)}/${encodeURIComponent(flagKey)}`,
+      {
+        method: 'PATCH',
+        contentType: 'application/json',
+        body: { comment: comment || '', patch },
+      }
+    );
+  }
+
+  async deleteFlag(projectKey: string, flagKey: string): Promise<void> {
+    if (this.config.mode === 'sandbox') {
+      sandboxEngine.deleteFlag(projectKey, flagKey);
+      return;
+    }
+    await this.liveFetch(
+      `/flags/${encodeURIComponent(projectKey)}/${encodeURIComponent(flagKey)}`,
+      { method: 'DELETE' }
+    );
+  }
+
+  // ---- Segments ----
+  async listSegments(projectKey: string, environmentKey: string): Promise<Segment[]> {
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.getSegments(projectKey, environmentKey);
+    }
+    type PaginatedSegments = {
+      items?: Segment[];
+      _links?: { next?: { href: string } };
+    };
+    const collected: Segment[] = [];
+    const seen = new Set<string>();
+    let nextPath: string | null = `/segments/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}?limit=100`;
+    let pages = 0;
+
+    while (nextPath && pages < 10) {
+      pages += 1;
+      const res: PaginatedSegments = await this.liveFetch<PaginatedSegments>(nextPath);
+      for (const s of res.items || []) {
+        if (seen.has(s.key)) continue;
+        seen.add(s.key);
+        collected.push({
+          ...s,
+          tags: s.tags || [],
+          included: s.included || [],
+          excluded: s.excluded || [],
+          rules: s.rules || [],
+        });
+      }
+      nextPath = res._links?.next?.href ? this.stripApiV2Prefix(res._links.next.href) : null;
+    }
+
+    return collected;
+  }
+
+  async createSegment(
+    projectKey: string,
+    environmentKey: string,
+    input: CreateSegmentInput
+  ): Promise<Segment> {
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.createSegment(projectKey, environmentKey, input);
+    }
+    return this.liveFetch<Segment>(
+      `/segments/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}`,
+      { method: 'POST', body: input }
+    );
+  }
+
+  async updateSegment(
+    projectKey: string,
+    environmentKey: string,
+    segmentKey: string,
+    updated: Partial<Pick<Segment, 'name' | 'description' | 'tags' | 'included' | 'excluded' | 'rules'>>,
+    comment?: string
+  ): Promise<Segment> {
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.updateSegment(projectKey, environmentKey, segmentKey, updated, comment);
+    }
+    const ops: JsonPatchOp[] = [];
+    if (updated.name !== undefined) ops.push({ op: 'replace', path: '/name', value: updated.name });
+    if (updated.description !== undefined)
+      ops.push({ op: 'replace', path: '/description', value: updated.description });
+    if (updated.tags !== undefined) ops.push({ op: 'replace', path: '/tags', value: updated.tags });
+    if (updated.included !== undefined)
+      ops.push({ op: 'replace', path: '/included', value: updated.included });
+    if (updated.excluded !== undefined)
+      ops.push({ op: 'replace', path: '/excluded', value: updated.excluded });
+    if (updated.rules !== undefined) ops.push({ op: 'replace', path: '/rules', value: updated.rules });
+
+    return this.liveFetch<Segment>(
+      `/segments/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}/${encodeURIComponent(segmentKey)}`,
+      {
+        method: 'PATCH',
+        contentType: 'application/json',
+        body: { comment: comment || '', patch: ops },
+      }
+    );
+  }
+
+  async deleteSegment(projectKey: string, environmentKey: string, segmentKey: string): Promise<void> {
+    if (this.config.mode === 'sandbox') {
+      sandboxEngine.deleteSegment(projectKey, environmentKey, segmentKey);
+      return;
+    }
+    await this.liveFetch(
+      `/segments/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}/${encodeURIComponent(segmentKey)}`,
+      { method: 'DELETE' }
+    );
+  }
+
+  // ---- Contexts ----
+  async listContexts(
+    projectKey: string,
+    environmentKey: string,
+    query?: string
+  ): Promise<ContextInstance[]> {
+    if (this.config.mode === 'sandbox') {
+      const all = sandboxEngine.getContexts(projectKey, environmentKey);
+      if (!query?.trim()) return all;
+      const q = query.toLowerCase();
+      return all.filter(
+        (c) =>
+          c.key.toLowerCase().includes(q) ||
+          c.name.toLowerCase().includes(q) ||
+          c.kind.toLowerCase().includes(q) ||
+          JSON.stringify(c.attributes).toLowerCase().includes(q)
+      );
+    }
+
+    const body: Record<string, unknown> = { limit: 50 };
+    if (query?.trim()) body.filter = query.trim();
+    const res = await this.liveFetch<{
+      items?: Array<{
+        id?: string;
+        applicationId?: string;
+        lastSeen?: number;
+        context?: Record<string, unknown>;
+      }>;
+    }>(
+      `/projects/${encodeURIComponent(projectKey)}/environments/${encodeURIComponent(environmentKey)}/contexts/search`,
+      { method: 'POST', body }
+    );
+
+    return (res.items || []).map((item, idx) => {
+      const ctx = item.context || {};
+      const { key, kind, name, anonymous, ...rest } = ctx;
+      return {
+        id: item.id || `${String(kind || 'user')}:${String(key || idx)}`,
+        key: String(key || 'unknown'),
+        kind: String(kind || 'user'),
+        name: String(name || key || 'Unnamed Context'),
+        anonymous: Boolean(anonymous),
+        lastSeen: item.lastSeen || Date.now(),
+        attributes: rest,
+      };
+    });
+  }
+
+  async createSandboxContext(
+    projectKey: string,
+    environmentKey: string,
+    ctx: Omit<ContextInstance, 'id' | 'lastSeen'>
+  ): Promise<ContextInstance> {
+    return sandboxEngine.addContext(projectKey, environmentKey, ctx);
+  }
+
+  // ---- Audit Log ----
+  async listAuditLogs(params?: {
+    q?: string;
+    kind?: string;
+    spec?: string;
+    projectKey?: string;
+    environmentKey?: string;
+    flagKey?: string;
+    scope?: 'environment' | 'project' | 'all';
+    limit?: number;
+    before?: number;
+  }): Promise<AuditLogEntry[]> {
+    const rawLimit = params?.limit ?? 20;
+    const safeLimit = Number.isFinite(rawLimit)
+      ? Math.min(20, Math.max(0, Math.trunc(rawLimit)))
+      : 20;
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.getAuditLogs({ ...params, limit: safeLimit });
+    }
+
+    const qs = new URLSearchParams();
+    qs.set('limit', String(safeLimit));
+    if (params?.q?.trim()) qs.set('q', params.q.trim());
+    if (params?.before !== undefined) qs.set('before', String(params.before));
+
+    const scope = params?.scope ?? (params?.projectKey ? 'environment' : 'all');
+    const proj = params?.projectKey?.trim();
+    const env = params?.environmentKey?.trim();
+    const flag = params?.flagKey && params.flagKey !== 'all' ? params.flagKey.trim() : undefined;
+    const kind = params?.kind && params.kind !== 'all' ? params.kind : undefined;
+
+    // Build LaunchDarkly resource specifier statements for POST /auditlog search
+    let resources: string[] | null = null;
+    let fallbackSpec: string | undefined = params?.spec?.trim() || undefined;
+
+    if (params?.spec?.trim()) {
+      resources = [params.spec.trim()];
+    } else if (flag && proj) {
+      if (scope === 'environment' && env) {
+        resources = [`proj/${proj}:env/${env}:flag/${flag}`, `proj/${proj}:flag/${flag}`];
+        fallbackSpec = `proj/${proj}:env/${env}:flag/${flag}`;
+      } else {
+        resources = [`proj/${proj}:env/*:flag/${flag}`, `proj/${proj}:flag/${flag}`];
+        fallbackSpec = `proj/${proj}:env/*:flag/${flag}`;
+      }
+    } else if (scope === 'environment' && proj && env) {
+      if (kind === 'flag') {
+        resources = [`proj/${proj}:env/${env}:flag/*`];
+        fallbackSpec = `proj/${proj}:env/${env}:flag/*`;
+      } else if (kind === 'segment') {
+        resources = [`proj/${proj}:env/${env}:segment/*`];
+        fallbackSpec = `proj/${proj}:env/${env}:segment/*`;
+      } else if (kind === 'environment') {
+        resources = [`proj/${proj}:env/${env}`];
+        fallbackSpec = `proj/${proj}:env/${env}`;
+      } else if (kind === 'project') {
+        resources = [`proj/${proj}`];
+        fallbackSpec = `proj/${proj}`;
+      } else {
+        resources = [
+          `proj/${proj}:env/${env}`,
+          `proj/${proj}:env/${env}:flag/*`,
+          `proj/${proj}:env/${env}:segment/*`,
+        ];
+        fallbackSpec = `proj/${proj}:env/${env}:flag/*`;
+      }
+    } else if (scope === 'project' && proj) {
+      if (kind === 'flag') {
+        resources = [`proj/${proj}:env/*:flag/*`, `proj/${proj}:flag/*`];
+        fallbackSpec = `proj/${proj}:env/*:flag/*`;
+      } else if (kind === 'segment') {
+        resources = [`proj/${proj}:env/*:segment/*`];
+        fallbackSpec = `proj/${proj}:env/*:segment/*`;
+      } else if (kind === 'environment') {
+        resources = [`proj/${proj}:env/*`];
+        fallbackSpec = `proj/${proj}:env/*`;
+      } else if (kind === 'project') {
+        resources = [`proj/${proj}`];
+        fallbackSpec = `proj/${proj}`;
+      } else {
+        resources = [
+          `proj/${proj}`,
+          `proj/${proj}:env/*`,
+          `proj/${proj}:env/*:flag/*`,
+          `proj/${proj}:env/*:segment/*`,
+          `proj/${proj}:flag/*`,
+        ];
+        fallbackSpec = `proj/${proj}:env/*:flag/*`;
+      }
+    }
+
+    let items: AuditLogEntry[] = [];
+    if (resources && resources.length > 0) {
+      try {
+        const res = await this.liveFetch<{ items: AuditLogEntry[] }>(
+          `/auditlog?${qs.toString()}`,
+          {
+            method: 'POST',
+            body: [{ effect: 'allow', resources, actions: ['*'] }],
+          }
+        );
+        items = res.items || [];
+      } catch (err) {
+        // Fallback to GET /auditlog?spec=... if POST search is restricted by token policy
+        if (err instanceof LaunchDarklyApiError && (err.status === 400 || err.status === 403 || err.status === 405)) {
+          const getQs = new URLSearchParams(qs);
+          if (fallbackSpec) getQs.set('spec', fallbackSpec);
+          const res = await this.liveFetch<{ items: AuditLogEntry[] }>(`/auditlog?${getQs.toString()}`);
+          items = res.items || [];
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      const res = await this.liveFetch<{ items: AuditLogEntry[] }>(`/auditlog?${qs.toString()}`);
+      items = res.items || [];
+    }
+
+    if (kind) {
+      items = items.filter((i) => i.kind === kind);
+    }
+    return items;
+  }
+
+  async getAuditLogEntry(id: string): Promise<AuditLogEntry | undefined> {
+    if (this.config.mode === 'sandbox') {
+      return sandboxEngine.getAuditLogEntry(id);
+    }
+    return this.liveFetch<AuditLogEntry>(`/auditlog/${encodeURIComponent(id)}`);
+  }
+}
