@@ -312,14 +312,39 @@ client.on('ready', () => {
             </div>
 
             {!persistentSecretConfigured && (
-              <div className="p-3 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-[11.5px] text-amber-900 dark:text-amber-200 flex items-start gap-2">
+              <div className="p-3 rounded-lg border border-amber-300 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/40 text-[11.5px] text-amber-950 dark:text-amber-200 flex items-start gap-2.5">
                 <Info className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                <span>
-                  Running with a temporary in-memory encryption key. Add a random{' '}
-                  <code className="font-mono font-semibold">SESSION_SECRET</code> environment
-                  variable in your Vercel or server settings so saved sessions survive cold starts
-                  and restarts.
-                </span>
+                <div className="space-y-1.5 min-w-0">
+                  <div className="font-semibold text-amber-950 dark:text-amber-100">
+                    SESSION_SECRET is not set on this server
+                  </div>
+                  <p className="leading-snug">
+                    Without a fixed <code className="font-mono font-semibold">SESSION_SECRET</code>{' '}
+                    in Vercel Project Settings → Environment Variables, serverless cold starts or
+                    parallel instances generate a new temporary key and expire your session within
+                    1–2 minutes.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const bytes = new Uint8Array(32);
+                      crypto.getRandomValues(bytes);
+                      const secret = btoa(String.fromCharCode(...bytes))
+                        .replace(/\+/g, '-')
+                        .replace(/\//g, '_')
+                        .replace(/=+$/, '');
+                      handleCopy('session-secret', secret, 'Generated SESSION_SECRET');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-400/70 dark:border-amber-700 bg-white dark:bg-slate-900 text-amber-900 dark:text-amber-200 hover:bg-amber-100/60 dark:hover:bg-amber-950/60 text-[11px] font-semibold transition-colors"
+                  >
+                    {copiedId === 'session-secret' ? (
+                      <Check className="w-3 h-3 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>Copy random 32-byte SESSION_SECRET</span>
+                  </button>
+                </div>
               </div>
             )}
 

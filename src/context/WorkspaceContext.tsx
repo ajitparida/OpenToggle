@@ -207,23 +207,34 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     setSessionVersion((v) => v + 1);
   }, []);
 
-  const handleSessionExpired = useCallback(() => {
-    if (sessionExpiredNotifiedRef.current) return;
-    sessionExpiredNotifiedRef.current = true;
-    resetToSandboxLocal();
-    postSessionSync({
-      type: 'DISCONNECTED',
-      senderId: tabIdRef.current,
-      reason: 'expired',
-    });
-    setConnectionModalTab('api');
-    setConnectionModalOpen(true);
-    pushToast({
-      type: 'error',
-      title: 'LaunchDarkly session expired',
-      description: 'Please reconnect your LaunchDarkly Access Token to continue in live mode.',
-    });
-  }, [resetToSandboxLocal, postSessionSync, pushToast]);
+  const handleSessionExpired = useCallback(
+    (details?: { code?: string; message?: string }) => {
+      if (sessionExpiredNotifiedRef.current) return;
+      sessionExpiredNotifiedRef.current = true;
+      const isMissingSecret = details?.code === 'session_secret_missing';
+      if (isMissingSecret) {
+        setPersistentSecretConfigured(false);
+      }
+      resetToSandboxLocal();
+      postSessionSync({
+        type: 'DISCONNECTED',
+        senderId: tabIdRef.current,
+        reason: 'expired',
+      });
+      setConnectionModalTab('api');
+      setConnectionModalOpen(true);
+      pushToast({
+        type: 'error',
+        title: isMissingSecret
+          ? 'SESSION_SECRET not configured on server'
+          : 'LaunchDarkly session expired',
+        description: isMissingSecret
+          ? 'Temporary in-memory key reset after a serverless restart. Add SESSION_SECRET in Vercel Project Settings → Environment Variables and redeploy.'
+          : 'Please reconnect your LaunchDarkly Access Token to continue in live mode.',
+      });
+    },
+    [resetToSandboxLocal, postSessionSync, pushToast]
+  );
 
   const clientRef = useRef<LaunchDarklyClient>(
     new LaunchDarklyClient({
@@ -330,14 +341,23 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
           setSessionIdleExpiresAt(info.idleExpiresAt ?? null);
           setSessionRememberDays(info.rememberDays ?? DEFAULT_REMEMBER_DAYS);
           setCallerIdentity(info.callerIdentity ?? { tokenName: 'Connected Access Token' });
-        } else if (info.reason === 'revoked' || info.reason === 'expired') {
+        } else if (
+          info.reason === 'revoked' ||
+          info.reason === 'expired' ||
+          info.reason === 'secret_missing'
+        ) {
           pushToast({
-            type: 'info',
+            type: info.reason === 'secret_missing' ? 'error' : 'info',
             title:
-              info.reason === 'revoked'
-                ? 'Saved token was revoked'
-                : 'Saved LaunchDarkly session expired',
-            description: 'Switched to Sandbox Mode. Open Connect API to sign in again.',
+              info.reason === 'secret_missing'
+                ? 'SESSION_SECRET not configured on server'
+                : info.reason === 'revoked'
+                  ? 'Saved token was revoked'
+                  : 'Saved LaunchDarkly session expired',
+            description:
+              info.reason === 'secret_missing'
+                ? 'Temporary encryption key reset after a serverless restart. Add SESSION_SECRET in Vercel Settings → Environment Variables and redeploy.'
+                : 'Switched to Sandbox Mode. Open Connect API to sign in again.',
           });
         }
       } catch {

@@ -15,7 +15,6 @@ import {
   isEmbeddedPreviewRequest,
   isHttpsRequest,
   isUnsafeProxyPath,
-  isValidApiKeyFormat,
   readSessionFromRequest,
   sanitizeErrorMessage,
   sealSession,
@@ -32,7 +31,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-const ALLOWED_METHODS = new Set(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']);
+const ALLOWED_METHODS = new Set(['GET', 'POST', 'PATCH', 'DELETE']);
 
 const ALLOWED_CONTENT_TYPES = new Set([
   'application/json',
@@ -47,6 +46,7 @@ async function createServer() {
   app.use((_req: Request, res: Response, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     next();
   });
   app.use(express.json({ limit: '2mb', type: ['application/json', 'application/*+json'] }));
@@ -77,31 +77,18 @@ async function createServer() {
         return;
       }
 
-      if (method !== 'GET') {
-        const csrfCheck = verifySameOriginRequest(req);
-        if (!csrfCheck.ok) {
-          res.status(403).json({ code: 'csrf_rejected', message: csrfCheck.message });
-          return;
-        }
+      // Enforce same-origin + custom header check on all proxy requests (including GET)
+      const csrfCheck = verifySameOriginRequest(req);
+      if (!csrfCheck.ok) {
+        res.status(403).json({ code: 'csrf_rejected', message: csrfCheck.message });
+        return;
       }
 
-      // Prefer decrypted HttpOnly session cookie (or sealed header fallback in strict iframes)
+      // Strictly require a decrypted server-sealed HttpOnly session cookie (no raw X-LD-API-Key bypass)
       const readResult = readSessionFromRequest(req);
       const { session, hadCookie, ephemeralMismatch } = readResult;
-      let apiKey = session?.apiKey || '';
-      // Strictly pin upstream host region to the sealed session whenever a session is active
-      const regionParam: string = session
-        ? session.region
-        : (req.header('x-ld-region') || 'us').toLowerCase();
 
-      if (!apiKey) {
-        const headerKey = req.header('x-ld-api-key')?.trim();
-        if (isValidApiKeyFormat(headerKey)) {
-          apiKey = headerKey.trim();
-        }
-      }
-
-      if (!apiKey) {
+      if (!session) {
         if (hadCookie) {
           res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
         }
@@ -111,10 +98,13 @@ async function createServer() {
             ? 'Session cookie could not be decrypted because SESSION_SECRET is not set on this server. Add a 32+ character SESSION_SECRET environment variable and restart/redeploy.'
             : hadCookie
               ? 'Your saved LaunchDarkly session has expired. Please reconnect your Access Token.'
-              : 'Missing or invalid LaunchDarkly API Access Token.',
+              : 'Missing or invalid LaunchDarkly API session. Please connect your Access Token.',
         });
         return;
       }
+
+      const apiKey = session.apiKey;
+      const regionParam: LDRegion = session.region;
 
       const baseOrigin = ALLOWED_LD_ORIGINS[regionParam as LDRegion];
       if (!baseOrigin) {

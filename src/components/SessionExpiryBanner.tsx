@@ -3,7 +3,9 @@ import { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { ExtendDurationDays } from '../types/launchdarkly';
 
-const EARLY_WARNING_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 hours before expiration
+const MULTI_DAY_EARLY_WARNING_MS = 24 * 60 * 60 * 1000; // 24 hours for 7d/30d sessions
+const ONE_DAY_EARLY_WARNING_MS = 4 * 60 * 60 * 1000; // 4 hours for 1-day sessions
+const EPHEMERAL_EARLY_WARNING_MS = 2 * 60 * 60 * 1000; // 2 hours for 12h session-only
 const URGENT_WARNING_WINDOW_MS = 5 * 60 * 1000; // 5 minutes before expiration
 const EXTEND_CHOICES: ExtendDurationDays[] = [1, 7, 30];
 
@@ -29,11 +31,19 @@ export function SessionExpiryBanner() {
     mode,
     sessionExpiresAt,
     sessionMaxExpiresAt,
+    sessionRememberDays,
     extendLiveSession,
     notifySessionExpired,
     openConnectionModal,
     pushToast,
   } = useWorkspace();
+
+  const earlyWarningWindowMs =
+    sessionRememberDays >= 7
+      ? MULTI_DAY_EARLY_WARNING_MS
+      : sessionRememberDays === 1
+        ? ONE_DAY_EARLY_WARNING_MS
+        : EPHEMERAL_EARLY_WARNING_MS;
 
   const [now, setNow] = useState<number>(() => Date.now());
   const [wakeTick, setWakeTick] = useState<number>(0);
@@ -53,9 +63,9 @@ export function SessionExpiryBanner() {
       return undefined;
     }
 
-    // More than 24 hours remaining: schedule a single wake-up timer for the 24-hour threshold
-    if (remaining > EARLY_WARNING_WINDOW_MS) {
-      const delay = Math.min(remaining - EARLY_WARNING_WINDOW_MS, 2_147_483_647);
+    // Outside the early warning window: schedule a single wake-up timer for the exact threshold
+    if (remaining > earlyWarningWindowMs) {
+      const delay = Math.min(remaining - earlyWarningWindowMs, 2_147_483_647);
       const wakeTimer = window.setTimeout(() => {
         setNow(Date.now());
         setWakeTick((t) => t + 1);
@@ -63,7 +73,7 @@ export function SessionExpiryBanner() {
       return () => window.clearTimeout(wakeTimer);
     }
 
-    // Between 24 hours and 5 minutes remaining: tick every 30s and wake accurately at the 5-minute mark
+    // Between early warning and 5 minutes remaining: tick every 30s and wake accurately at the 5-minute mark
     if (remaining > URGENT_WARNING_WINDOW_MS) {
       const toUrgent = remaining - URGENT_WARNING_WINDOW_MS;
       const urgentTimer = window.setTimeout(() => {
@@ -92,12 +102,12 @@ export function SessionExpiryBanner() {
     }, 1000);
 
     return () => window.clearInterval(interval);
-  }, [mode, sessionExpiresAt, wakeTick, notifySessionExpired]);
+  }, [mode, sessionExpiresAt, earlyWarningWindowMs, wakeTick, notifySessionExpired]);
 
   if (mode !== 'live' || !sessionExpiresAt) return null;
 
   const remainingMs = sessionExpiresAt - now;
-  if (remainingMs <= 0 || remainingMs > EARLY_WARNING_WINDOW_MS) return null;
+  if (remainingMs <= 0 || remainingMs > earlyWarningWindowMs) return null;
 
   const isUrgent = remainingMs <= URGENT_WARNING_WINDOW_MS;
   if (isUrgent && dismissedUrgentForExp === sessionExpiresAt) return null;

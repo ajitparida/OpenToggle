@@ -864,6 +864,9 @@ export class SandboxEngine {
           return attrStr.includes(tStr);
         case 'matches':
           try {
+            if (tStr.length > 200 || attrStr.length > 2000) return false;
+            // Reject nested quantifiers that can trigger catastrophic backtracking
+            if (/\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]/.test(tStr)) return false;
             return new RegExp(tStr).test(attrStr);
           } catch {
             return false;

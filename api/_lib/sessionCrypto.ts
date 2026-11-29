@@ -382,21 +382,28 @@ export function isHttpsRequest(req: IncomingMessage): boolean {
 }
 
 export function isEmbeddedPreviewRequest(req: IncomingMessage): boolean {
-  const secFetchDest = (getHeader(req, 'sec-fetch-dest') || '').trim().toLowerCase();
-  if (secFetchDest === 'iframe' || secFetchDest === 'frame') return true;
-
-  const secFetchSite = (getHeader(req, 'sec-fetch-site') || '').trim().toLowerCase();
-  if (secFetchSite === 'cross-site') return true;
-
-  const clientContext = (getHeader(req, CLIENT_CONTEXT_HEADER) || '').trim().toLowerCase();
-  if (clientContext === 'embedded') return true;
-
+  // Never allow client-supplied headers to downgrade production cookies or leak sealed blobs.
+  // Embedded iframe mode (SameSite=None; Partitioned + sealed fallback) is permitted ONLY on
+  // recognized preview hosts or when explicitly opted in via server env ALLOW_EMBEDDED_IFRAME=true.
   const host = (getHeader(req, 'x-forwarded-host') || getHeader(req, 'host') || '')
     .split(',')[0]
     .trim()
     .toLowerCase();
+
   if (/^ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i.test(host)) {
     return true;
+  }
+
+  if (process.env.ALLOW_EMBEDDED_IFRAME === 'true') {
+    const secFetchDest = (getHeader(req, 'sec-fetch-dest') || '').trim().toLowerCase();
+    const secFetchSite = (getHeader(req, 'sec-fetch-site') || '').trim().toLowerCase();
+    const clientContext = (getHeader(req, CLIENT_CONTEXT_HEADER) || '').trim().toLowerCase();
+    return (
+      secFetchDest === 'iframe' ||
+      secFetchDest === 'frame' ||
+      secFetchSite === 'cross-site' ||
+      clientContext === 'embedded'
+    );
   }
 
   return false;
@@ -410,6 +417,7 @@ function isEphemeralCookieValue(raw: string | null | undefined): boolean {
 export function readSessionFromRequest(req: IncomingMessage): ReadSessionResult {
   const cookieHeader = getHeader(req, 'cookie');
   const isHttps = isHttpsRequest(req);
+  const isEmbedded = isEmbeddedPreviewRequest(req);
 
   const secureRaw = parseCookieValue(cookieHeader, SECURE_SESSION_COOKIE_NAME);
   if (secureRaw) {
@@ -443,8 +451,8 @@ export function readSessionFromRequest(req: IncomingMessage): ReadSessionResult 
     }
   }
 
-  // Fallback for strict cookie-blocking embedded iframes: accept AES-256-GCM sealed header
-  const headerRaw = getHeader(req, SEALED_SESSION_HEADER)?.trim();
+  // Fallback for strict cookie-blocking embedded preview iframes ONLY (never accepted on production)
+  const headerRaw = isEmbedded ? getHeader(req, SEALED_SESSION_HEADER)?.trim() : undefined;
   if (headerRaw) {
     const result = unsealSession(headerRaw);
     if (result) {
@@ -657,13 +665,24 @@ export function clampLaunchDarklyQueryParams(
 }
 
 function getClientIp(req: IncomingMessage): string {
-  const xff = getHeader(req, 'x-forwarded-for');
-  if (xff) {
-    const first = xff.split(',')[0].trim();
+  // Prefer authoritative platform edge headers over spoofable leftmost X-Forwarded-For
+  const vercelXff = getHeader(req, 'x-vercel-forwarded-for');
+  if (vercelXff) {
+    const first = vercelXff.split(',')[0].trim();
     if (first) return first.slice(0, 64);
   }
   const realIp = getHeader(req, 'x-real-ip')?.trim();
   if (realIp) return realIp.slice(0, 64);
+
+  const xff = getHeader(req, 'x-forwarded-for');
+  if (xff) {
+    const entries = xff
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean);
+    const rightmost = entries[entries.length - 1];
+    if (rightmost) return rightmost.slice(0, 64);
+  }
   return (req.socket?.remoteAddress || 'unknown').slice(0, 64);
 }
 
@@ -705,9 +724,18 @@ export async function readRawRequestBody(
   req: IncomingMessage & { body?: unknown }
 ): Promise<string | undefined> {
   if (req.body !== undefined && req.body !== null) {
-    if (typeof req.body === 'string') return req.body;
-    if (Buffer.isBuffer(req.body)) return req.body.toString('utf8');
-    return JSON.stringify(req.body);
+    let serialized: string;
+    if (typeof req.body === 'string') {
+      serialized = req.body;
+    } else if (Buffer.isBuffer(req.body)) {
+      serialized = req.body.toString('utf8');
+    } else {
+      serialized = JSON.stringify(req.body);
+    }
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_BODY_BYTES) {
+      throw new Error('PAYLOAD_TOO_LARGE');
+    }
+    return serialized;
   }
 
   const chunks: Buffer[] = [];
@@ -874,7 +902,7 @@ export async function handleSessionRequest(
 
   if (method === 'GET') {
     const readResult = readSessionFromRequest(req);
-    const { session, hadCookie } = readResult;
+    const { session, hadCookie, ephemeralMismatch } = readResult;
     if (!session) {
       if (hadCookie) {
         res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
@@ -882,7 +910,7 @@ export async function handleSessionRequest(
       sendJson(res, 200, {
         connected: false,
         persistentSecretConfigured,
-        reason: hadCookie ? 'expired' : undefined,
+        reason: ephemeralMismatch ? 'secret_missing' : hadCookie ? 'expired' : undefined,
       });
       return;
     }
@@ -1035,14 +1063,16 @@ export async function handleSessionRequest(
       return;
     }
 
-    const { session, hadCookie } = readSessionFromRequest(req);
+    const { session, hadCookie, ephemeralMismatch } = readSessionFromRequest(req);
     if (!session) {
       if (hadCookie) {
         res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
       }
       sendJson(res, 401, {
-        code: 'session_expired',
-        message: 'Your session has already expired. Please reconnect your LaunchDarkly Access Token.',
+        code: ephemeralMismatch ? 'session_secret_missing' : 'session_expired',
+        message: ephemeralMismatch
+          ? 'Session cookie could not be decrypted because SESSION_SECRET is not set on this server. Add a 32+ character SESSION_SECRET environment variable in Vercel Settings → Environment Variables and redeploy.'
+          : 'Your session has already expired. Please reconnect your LaunchDarkly Access Token.',
       });
       return;
     }

@@ -25,7 +25,7 @@ export interface SessionInfo {
   idleExpiresAt?: number | null;
   persistentSecretConfigured: boolean;
   callerIdentity?: CallerIdentity | null;
-  reason?: 'expired' | 'revoked';
+  reason?: 'expired' | 'revoked' | 'secret_missing';
   sealedSession?: string;
 }
 

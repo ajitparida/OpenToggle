@@ -12,7 +12,6 @@ import {
   isEmbeddedPreviewRequest,
   isHttpsRequest,
   isUnsafeProxyPath,
-  isValidApiKeyFormat,
   readRawRequestBody,
   readSessionFromRequest,
   sanitizeErrorMessage,
@@ -24,7 +23,7 @@ import {
   type LDRegion,
 } from './_lib/sessionCrypto.js';
 
-const ALLOWED_METHODS = new Set(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']);
+const ALLOWED_METHODS = new Set(['GET', 'POST', 'PATCH', 'DELETE']);
 
 const ALLOWED_CONTENT_TYPES = new Set([
   'application/json',
@@ -69,32 +68,18 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
       return;
     }
 
-    // Enforce same-origin + custom header check on all state-changing proxy requests
-    if (method !== 'GET') {
-      const csrfCheck = verifySameOriginRequest(req);
-      if (!csrfCheck.ok) {
-        sendJson(res, 403, { code: 'csrf_rejected', message: csrfCheck.message });
-        return;
-      }
+    // Enforce same-origin + custom header check on all proxy requests (including GET)
+    const csrfCheck = verifySameOriginRequest(req);
+    if (!csrfCheck.ok) {
+      sendJson(res, 403, { code: 'csrf_rejected', message: csrfCheck.message });
+      return;
     }
 
-    // Prefer decrypted HttpOnly session cookie (or sealed header fallback in strict iframes)
+    // Strictly require a decrypted server-sealed HttpOnly session cookie (no raw X-LD-API-Key bypass)
     const readResult = readSessionFromRequest(req);
     const { session, hadCookie, ephemeralMismatch } = readResult;
-    let apiKey = session?.apiKey || '';
-    // Strictly pin upstream host region to the sealed session whenever a session is active
-    const regionParam: string = session
-      ? session.region
-      : (getHeader(req, 'x-ld-region') || 'us').toLowerCase();
 
-    if (!apiKey) {
-      const headerKey = getHeader(req, 'x-ld-api-key')?.trim();
-      if (isValidApiKeyFormat(headerKey)) {
-        apiKey = headerKey.trim();
-      }
-    }
-
-    if (!apiKey) {
+    if (!session) {
       if (hadCookie) {
         res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
       }
@@ -104,10 +89,13 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
           ? 'Session cookie could not be decrypted because SESSION_SECRET is not set on this server. Add a 32+ character SESSION_SECRET environment variable in Vercel Settings → Environment Variables and redeploy.'
           : hadCookie
             ? 'Your saved LaunchDarkly session has expired. Please reconnect your Access Token.'
-            : 'Missing or invalid LaunchDarkly API Access Token.',
+            : 'Missing or invalid LaunchDarkly API session. Please connect your Access Token.',
       });
       return;
     }
+
+    const apiKey = session.apiKey;
+    const regionParam: LDRegion = session.region;
 
     const baseOrigin = ALLOWED_LD_ORIGINS[regionParam as LDRegion];
     if (!baseOrigin) {

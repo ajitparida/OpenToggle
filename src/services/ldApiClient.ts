@@ -49,7 +49,7 @@ export interface LDClientConfig {
   region: LDRegion;
   sealedSession?: string;
   onRateLimit?: (info: RateLimitInfo) => void;
-  onSessionExpired?: () => void;
+  onSessionExpired?: (details?: { code?: string; message?: string }) => void;
   onSessionRefreshed?: (update: { expiresAt?: number; sealedSession?: string }) => void;
 }
 
@@ -154,17 +154,23 @@ export class LaunchDarklyClient {
       };
       // ONLY 401 indicates an invalid/expired token; 403 (insufficient permissions) and 429 (rate limit) keep the session active
       if (res.status === 401 && this.config.onSessionExpired) {
-        this.config.onSessionExpired();
+        this.config.onSessionExpired({ code: errObj.code, message: errObj.message });
       }
+      const cleanResource = path.split('?')[0];
+      const methodLabel = (options?.method || 'GET').toUpperCase();
       const defaultMsg =
         res.status === 401
           ? 'Your LaunchDarkly session expired or the Access Token is no longer valid. Please reconnect.'
           : res.status === 403
-            ? 'Your API token does not have permission for this LaunchDarkly resource.'
+            ? `Access denied by LaunchDarkly (403) for ${methodLabel} ${cleanResource}. Your API token does not have permission for this resource.`
             : res.status === 429
               ? 'LaunchDarkly API rate limit exceeded. Please wait a moment and retry.'
               : `LaunchDarkly API error (${res.status})`;
-      throw new LaunchDarklyApiError(errObj.message || defaultMsg, res.status, errObj.code);
+      const resolvedMsg =
+        res.status === 403 && errObj.code === 'forbidden'
+          ? `Access denied by LaunchDarkly for ${methodLabel} ${cleanResource}: ${errObj.message || 'insufficient token permissions'}. Check your token role/policy in LaunchDarkly Account Settings → Authorization.`
+          : errObj.message || defaultMsg;
+      throw new LaunchDarklyApiError(resolvedMsg, res.status, errObj.code);
     }
 
     return data as T;
@@ -251,7 +257,7 @@ export class LaunchDarklyClient {
         code?: string;
       };
       if (res.status === 401 && this.config.onSessionExpired) {
-        this.config.onSessionExpired();
+        this.config.onSessionExpired({ code: errObj.code, message: errObj.message });
       }
       throw new LaunchDarklyApiError(
         errObj.message || `Unable to extend session (${res.status}).`,
