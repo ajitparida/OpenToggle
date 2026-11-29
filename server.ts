@@ -87,7 +87,7 @@ async function createServer() {
 
       // Prefer decrypted HttpOnly session cookie (or sealed header fallback in strict iframes)
       const readResult = readSessionFromRequest(req);
-      const { session, hadCookie } = readResult;
+      const { session, hadCookie, ephemeralMismatch } = readResult;
       let apiKey = session?.apiKey || '';
       // Strictly pin upstream host region to the sealed session whenever a session is active
       const regionParam: string = session
@@ -106,10 +106,12 @@ async function createServer() {
           res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
         }
         res.status(401).json({
-          code: 'unauthorized',
-          message: hadCookie
-            ? 'Your saved LaunchDarkly session has expired. Please reconnect your Access Token.'
-            : 'Missing or invalid LaunchDarkly API Access Token.',
+          code: ephemeralMismatch ? 'session_secret_missing' : 'unauthorized',
+          message: ephemeralMismatch
+            ? 'Session cookie could not be decrypted because SESSION_SECRET is not set on this server. Add a 32+ character SESSION_SECRET environment variable and restart/redeploy.'
+            : hadCookie
+              ? 'Your saved LaunchDarkly session has expired. Please reconnect your Access Token.'
+              : 'Missing or invalid LaunchDarkly API Access Token.',
         });
         return;
       }

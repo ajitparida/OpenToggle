@@ -71,6 +71,7 @@ export interface ReadSessionResult {
   sealedToken: string | null;
   rotatedKey: boolean;
   legacyCookieName: boolean;
+  ephemeralMismatch: boolean;
 }
 
 // Ephemeral fallback key for local preview when SESSION_SECRET is unset (in-memory only)
@@ -401,6 +402,11 @@ export function isEmbeddedPreviewRequest(req: IncomingMessage): boolean {
   return false;
 }
 
+function isEphemeralCookieValue(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  return raw.startsWith(`${COOKIE_VERSION}.ephemeral.`);
+}
+
 export function readSessionFromRequest(req: IncomingMessage): ReadSessionResult {
   const cookieHeader = getHeader(req, 'cookie');
   const isHttps = isHttpsRequest(req);
@@ -416,6 +422,7 @@ export function readSessionFromRequest(req: IncomingMessage): ReadSessionResult 
         sealedToken: secureRaw,
         rotatedKey: result.rotatedKey,
         legacyCookieName: false,
+        ephemeralMismatch: false,
       };
     }
   }
@@ -431,6 +438,7 @@ export function readSessionFromRequest(req: IncomingMessage): ReadSessionResult 
         sealedToken: devRaw,
         rotatedKey: result.rotatedKey,
         legacyCookieName: isHttps,
+        ephemeralMismatch: false,
       };
     }
   }
@@ -447,9 +455,16 @@ export function readSessionFromRequest(req: IncomingMessage): ReadSessionResult 
         sealedToken: headerRaw,
         rotatedKey: result.rotatedKey,
         legacyCookieName: false,
+        ephemeralMismatch: false,
       };
     }
   }
+
+  const ephemeralMismatch =
+    !isPersistentSecretConfigured() &&
+    (isEphemeralCookieValue(secureRaw) ||
+      isEphemeralCookieValue(devRaw) ||
+      isEphemeralCookieValue(headerRaw));
 
   return {
     session: null,
@@ -458,6 +473,7 @@ export function readSessionFromRequest(req: IncomingMessage): ReadSessionResult 
     sealedToken: null,
     rotatedKey: false,
     legacyCookieName: false,
+    ephemeralMismatch,
   };
 }
 

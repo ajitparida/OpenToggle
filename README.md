@@ -79,7 +79,7 @@ npm run start    # Start production server on port 3000
 ## Project Structure
 
 - `api/_lib/sessionCrypto.ts` — Shared HKDF-SHA256 / AES-256-GCM session engine, key rotation, rate limiter, path allowlist, and `/api/session` handler.
-- `api/ld.ts` & `api/session.ts` — Vercel Serverless entrypoints (using explicit `.js` ESM relative imports).
+- `api/ld.ts` — Unified Vercel Serverless entrypoint handling both `/api/session` (via `vercel.json` rewrite) and `/api/ld/*` (using explicit `.js` ESM relative imports).
 - `server.ts` — Express 4 server with `/api/session`, `/api/ld/*`, and Vite middleware (dev) / `dist/` static hosting (prod).
 - `src/context/WorkspaceContext.tsx` — Global mode (sandbox/live), session lifecycle, `BroadcastChannel` tab sync, project/environment state, per-project pinned environments, command palette, review-and-save modal, and toasts.
 - `src/services/ldApiClient.ts` — Typed LaunchDarkly REST API v2 client with pagination, semantic/JSON patch helpers, and sandbox routing.

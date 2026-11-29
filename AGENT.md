@@ -5,7 +5,7 @@ Engineering guidelines and architectural invariants for this repository.
 ## Runtime & Stack
 
 - **Frontend**: React 19 + TypeScript + Vite 8 + Tailwind CSS v4 (`@import "tailwindcss";` in `src/index.css`) + `lucide-react`.
-- **Backend**: Express 4 (`server.ts`) running on port `3000` via `tsx server.ts` in dev and serving `dist/` in production, plus Vercel Serverless Functions under `api/` (`api/ld.ts`, `api/session.ts`, `api/health.ts`, `api/_lib/sessionCrypto.ts`).
+- **Backend**: Express 4 (`server.ts`) running on port `3000` via `tsx server.ts` in dev and serving `dist/` in production, plus Vercel Serverless Functions under `api/` (`api/ld.ts`, `api/health.ts`, `api/_lib/sessionCrypto.ts`). `/api/session` routes through `api/ld.ts` via `vercel.json` rewrite so both endpoints share one function instance.
 - **ESM Compatibility (Vercel-Critical)**: Because `package.json` declares `"type": "module"`, all relative imports inside `api/` and `server.ts` MUST use explicit `.js` extensions (e.g. `from './_lib/sessionCrypto.js'`) so Node.js ESM on Vercel never fails with `ERR_MODULE_NOT_FOUND` (`FUNCTION_INVOCATION_FAILED`).
 - **Verification**: Always run `npm run lint` (`tsc --noEmit`) and `npm run build` (`vite build`) after code changes.
 
