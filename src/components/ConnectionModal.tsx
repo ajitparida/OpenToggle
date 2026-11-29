@@ -2,10 +2,12 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  Clock,
   Code2,
   Copy,
   Eye,
   EyeOff,
+  Info,
   KeyRound,
   RotateCcw,
   ShieldCheck,
@@ -13,15 +15,25 @@ import {
 } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { LDRegion } from '../types/launchdarkly';
-import { maskSecret, normalizeHexColor } from '../utils/formatters';
+import type { ExtendDurationDays, LDRegion, SessionDurationDays } from '../types/launchdarkly';
+import { formatExactTimestamp, maskSecret, normalizeHexColor } from '../utils/formatters';
 
 type SdkLang = 'react' | 'node' | 'js';
+
+const DURATION_OPTIONS: { days: SessionDurationDays; label: string; hint: string }[] = [
+  { days: 0, label: 'Session only', hint: 'Clears on close' },
+  { days: 1, label: '1 day', hint: '24 hours' },
+  { days: 7, label: '7 days', hint: '1 week' },
+  { days: 30, label: '30 days', hint: '1 month' },
+];
 
 export function ConnectionModal() {
   const {
     mode,
     region,
+    sessionExpiresAt,
+    sessionRememberDays,
+    persistentSecretConfigured,
     callerIdentity,
     rateLimit,
     activeProject,
@@ -30,6 +42,7 @@ export function ConnectionModal() {
     connectionModalTab,
     setConnectionModalOpen,
     connectLiveApi,
+    extendLiveSession,
     disconnectToSandbox,
     resetSandbox,
     pushToast,
@@ -38,8 +51,11 @@ export function ConnectionModal() {
   const [activeTab, setActiveTab] = useState<'api' | 'sdk'>(connectionModalTab);
   const [tokenInput, setTokenInput] = useState('');
   const [selectedRegion, setSelectedRegion] = useState<LDRegion>(region);
+  const [rememberDays, setRememberDays] = useState<SessionDurationDays>(sessionRememberDays);
   const [showToken, setShowToken] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
+  const [extendingDays, setExtendingDays] = useState<ExtendDurationDays | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // SDK tab states
@@ -51,9 +67,19 @@ export function ConnectionModal() {
   useEffect(() => {
     if (connectionModalOpen) {
       setActiveTab(connectionModalTab);
+      setSelectedRegion(region);
+      setRememberDays(sessionRememberDays);
       setSelectedEnvKey(activeEnvironment?.key || activeProject?.environments[0]?.key || '');
+      setErrorMsg(null);
     }
-  }, [connectionModalOpen, connectionModalTab, activeEnvironment, activeProject]);
+  }, [
+    connectionModalOpen,
+    connectionModalTab,
+    region,
+    sessionRememberDays,
+    activeEnvironment,
+    activeProject,
+  ]);
 
   if (!connectionModalOpen) return null;
 
@@ -75,13 +101,35 @@ export function ConnectionModal() {
     setErrorMsg(null);
     setSubmitting(true);
     try {
-      await connectLiveApi(tokenInput, selectedRegion);
+      await connectLiveApi(tokenInput, selectedRegion, rememberDays);
       setTokenInput('');
       setConnectionModalOpen(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to authenticate with LaunchDarkly.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    setDisconnecting(true);
+    try {
+      await disconnectToSandbox();
+      setConnectionModalOpen(false);
+    } finally {
+      setDisconnecting(false);
+    }
+  };
+
+  const handleQuickExtend = async (days: ExtendDurationDays) => {
+    setErrorMsg(null);
+    setExtendingDays(days);
+    try {
+      await extendLiveSession(days);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to extend session.');
+    } finally {
+      setExtendingDays(null);
     }
   };
 
@@ -178,10 +226,10 @@ client.on('ready', () => {
           <div className="p-5 sm:p-6 space-y-5 overflow-y-auto flex-1">
             {/* Active Mode Summary */}
             <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex items-start justify-between gap-4">
-              <div className="space-y-1">
+              <div className="space-y-1 min-w-0">
                 <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white">
                   <CheckCircle2
-                    className={`w-4 h-4 ${
+                    className={`w-4 h-4 shrink-0 ${
                       mode === 'live' ? 'text-emerald-600 dark:text-emerald-400' : 'text-[#405BFF] dark:text-[#7B91FF]'
                     }`}
                   />
@@ -198,6 +246,32 @@ client.on('ready', () => {
                       : `Authenticated with ${callerIdentity?.tokenName || 'Access Token'}`
                     : 'All flags, targeting rules, segments, contexts, and change history are interactive locally.'}
                 </p>
+                {mode === 'live' && (
+                  <div className="space-y-1.5 pt-0.5">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                      <Clock className="w-3 h-3 shrink-0" />
+                      <span>
+                        {sessionRememberDays > 0 && sessionExpiresAt
+                          ? `Encrypted cookie active · Expires ${formatExactTimestamp(sessionExpiresAt)}`
+                          : 'Encrypted cookie active for this browser session only'}
+                      </span>
+                    </p>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">Extend:</span>
+                      {([1, 7, 30] as ExtendDurationDays[]).map((d) => (
+                        <button
+                          key={d}
+                          type="button"
+                          disabled={extendingDays !== null || disconnecting}
+                          onClick={() => void handleQuickExtend(d)}
+                          className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors"
+                        >
+                          {extendingDays === d ? '…' : `+${d}d`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {mode === 'live' && rateLimit?.routeRemaining !== undefined && (
                   <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
                     Rate limit remaining: {rateLimit.routeRemaining} route / {rateLimit.globalRemaining ?? '—'} global
@@ -208,13 +282,11 @@ client.on('ready', () => {
               {mode === 'live' ? (
                 <button
                   type="button"
-                  onClick={() => {
-                    disconnectToSandbox();
-                    setConnectionModalOpen(false);
-                  }}
-                  className="px-3 py-1.5 rounded-md border border-slate-300 dark:border-slate-600 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  disabled={disconnecting}
+                  onClick={() => void handleDisconnect()}
+                  className="px-3 py-1.5 rounded-md border border-slate-300 dark:border-slate-600 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-50"
                 >
-                  Disconnect
+                  {disconnecting ? 'Clearing…' : 'Disconnect & forget'}
                 </button>
               ) : (
                 <button
@@ -230,6 +302,18 @@ client.on('ready', () => {
                 </button>
               )}
             </div>
+
+            {!persistentSecretConfigured && (
+              <div className="p-3 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-[11.5px] text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                <Info className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  Running with a temporary in-memory encryption key. Add a random{' '}
+                  <code className="font-mono font-semibold">SESSION_SECRET</code> environment
+                  variable in your Vercel or server settings so saved sessions survive cold starts
+                  and restarts.
+                </span>
+              </div>
+            )}
 
             {/* Connect Live API Form */}
             <form onSubmit={handleConnect} className="space-y-4">
@@ -304,6 +388,35 @@ client.on('ready', () => {
                 </p>
               </div>
 
+              {/* Selectable Encrypted Cookie Expiry */}
+              <div>
+                <div className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Stay connected for
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {DURATION_OPTIONS.map((opt) => {
+                    const active = rememberDays === opt.days;
+                    return (
+                      <button
+                        key={opt.days}
+                        type="button"
+                        onClick={() => setRememberDays(opt.days)}
+                        className={`min-h-[44px] px-2.5 py-2 rounded-lg border text-left transition-colors ${
+                          active
+                            ? 'border-[#405BFF] bg-[#405BFF]/8 text-[#405BFF] dark:text-[#8CA0FF]'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold leading-tight">{opt.label}</div>
+                        <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {opt.hint}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {errorMsg && (
                 <div className="p-3 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -314,7 +427,10 @@ client.on('ready', () => {
               <div className="flex items-start gap-2 text-[11px] text-slate-500 dark:text-slate-400 pt-1">
                 <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
                 <span>
-                  Your token stays strictly in browser memory for this session and is never stored in localStorage or disk.
+                  Your token is encrypted on the server (AES-256-GCM) inside an{' '}
+                  <code className="font-mono">HttpOnly</code> cookie scoped to{' '}
+                  <code className="font-mono">/api</code> — never stored in{' '}
+                  <code className="font-mono">localStorage</code> or readable by browser scripts.
                 </span>
               </div>
 

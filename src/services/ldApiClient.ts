@@ -1,6 +1,5 @@
 import type {
   AuditLogEntry,
-  CallerIdentity,
   ContextInstance,
   CreateEnvironmentInput,
   CreateFlagInput,
@@ -14,15 +13,23 @@ import type {
   RateLimitInfo,
   Segment,
   SemanticPatchInstruction,
+  ExtendDurationDays,
+  SessionDurationDays,
+  SessionInfo,
   WorkspaceMode,
 } from '../types/launchdarkly';
 import { sandboxEngine } from './sandboxEngine';
 
+const CLIENT_CSRF_HEADER = 'X-Requested-With';
+const CLIENT_CSRF_VALUE = 'ld-console';
+const SEALED_SESSION_HEADER = 'X-LD-Session';
+
 export interface LDClientConfig {
   mode: WorkspaceMode;
-  apiKey: string;
   region: LDRegion;
+  sealedSession?: string;
   onRateLimit?: (info: RateLimitInfo) => void;
+  onSessionExpired?: () => void;
 }
 
 export class LaunchDarklyApiError extends Error {
@@ -58,9 +65,13 @@ export class LaunchDarklyClient {
     }
   ): Promise<T> {
     const headers: Record<string, string> = {
-      'X-LD-API-Key': this.config.apiKey,
+      [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
       'X-LD-Region': this.config.region,
     };
+
+    if (this.config.sealedSession) {
+      headers[SEALED_SESSION_HEADER] = this.config.sealedSession;
+    }
 
     if (options?.contentType) {
       headers['Content-Type'] = options.contentType;
@@ -74,6 +85,7 @@ export class LaunchDarklyClient {
 
     const res = await fetch(`/api/ld${path}`, {
       method: options?.method || 'GET',
+      credentials: 'include',
       headers,
       body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
     });
@@ -106,9 +118,12 @@ export class LaunchDarklyClient {
         message?: string;
         code?: string;
       };
+      if (res.status === 401 && this.config.onSessionExpired) {
+        this.config.onSessionExpired();
+      }
       const defaultMsg =
         res.status === 401
-          ? 'Invalid or expired LaunchDarkly Access Token. Verify your Personal or Service Access Token.'
+          ? 'Your LaunchDarkly session expired or the Access Token is no longer valid. Please reconnect.'
           : res.status === 403
             ? 'Your API token does not have permission for this LaunchDarkly resource.'
             : res.status === 429
@@ -120,33 +135,109 @@ export class LaunchDarklyClient {
     return data as T;
   }
 
-  // ---- Authentication / Caller Identity ----
-  async verifyCredentials(apiKey: string, region: LDRegion): Promise<CallerIdentity> {
-    const tempClient = new LaunchDarklyClient({ mode: 'live', apiKey, region });
-    try {
-      const identity = await tempClient.liveFetch<CallerIdentity>('/caller-identity');
-      if (identity.memberId) {
-        try {
-          const member = await tempClient.liveFetch<{
-            email?: string;
-            firstName?: string;
-            lastName?: string;
-            role?: string;
-          }>(`/members/${encodeURIComponent(identity.memberId)}`);
-          return { ...identity, ...member };
-        } catch {
-          return identity;
-        }
-      }
-      return identity;
-    } catch (err) {
-      // Some restricted tokens cannot read /caller-identity; fallback to /projects?limit=1
-      if (err instanceof LaunchDarklyApiError && (err.status === 403 || err.status === 404)) {
-        await tempClient.liveFetch('/projects?limit=1');
-        return { tokenName: 'Scoped API Token', role: 'custom' };
-      }
-      throw err;
+  // ---- Server-Encrypted HttpOnly Session Management ----
+  async getSession(): Promise<SessionInfo> {
+    const res = await fetch('/api/session', {
+      method: 'GET',
+      credentials: 'include',
+      headers: {
+        [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+      },
+    });
+    if (!res.ok) {
+      return { connected: false, persistentSecretConfigured: false };
     }
+    return (await res.json()) as SessionInfo;
+  }
+
+  async createSession(
+    apiKey: string,
+    region: LDRegion,
+    rememberDays: SessionDurationDays
+  ): Promise<SessionInfo> {
+    const res = await fetch('/api/session', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+      },
+      body: JSON.stringify({ apiKey, region, rememberDays }),
+    });
+
+    const text = await res.text();
+    let data: unknown = undefined;
+    try {
+      data = text ? JSON.parse(text) : undefined;
+    } catch {
+      data = { message: text };
+    }
+
+    if (!res.ok) {
+      const errObj = (data && typeof data === 'object' ? data : {}) as {
+        message?: string;
+        code?: string;
+      };
+      throw new LaunchDarklyApiError(
+        errObj.message || `Unable to connect to LaunchDarkly (${res.status}).`,
+        res.status,
+        errObj.code
+      );
+    }
+
+    return data as SessionInfo;
+  }
+
+  async extendSession(rememberDays: ExtendDurationDays): Promise<SessionInfo> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+    };
+    if (this.config.sealedSession) {
+      headers[SEALED_SESSION_HEADER] = this.config.sealedSession;
+    }
+
+    const res = await fetch('/api/session', {
+      method: 'PATCH',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({ rememberDays }),
+    });
+
+    const text = await res.text();
+    let data: unknown = undefined;
+    try {
+      data = text ? JSON.parse(text) : undefined;
+    } catch {
+      data = { message: text };
+    }
+
+    if (!res.ok) {
+      const errObj = (data && typeof data === 'object' ? data : {}) as {
+        message?: string;
+        code?: string;
+      };
+      if (res.status === 401 && this.config.onSessionExpired) {
+        this.config.onSessionExpired();
+      }
+      throw new LaunchDarklyApiError(
+        errObj.message || `Unable to extend session (${res.status}).`,
+        res.status,
+        errObj.code
+      );
+    }
+
+    return data as SessionInfo;
+  }
+
+  async clearSession(): Promise<void> {
+    await fetch('/api/session', {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: {
+        [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+      },
+    });
   }
 
   private stripApiV2Prefix(href: string): string | null {
@@ -504,10 +595,11 @@ export class LaunchDarklyClient {
     };
     const collected: Segment[] = [];
     const seen = new Set<string>();
-    let nextPath: string | null = `/segments/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}?limit=100`;
+    // LaunchDarkly REST API v2 enforces limit <= 50 on GET /segments/{projectKey}/{environmentKey}
+    let nextPath: string | null = `/segments/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}?limit=50`;
     let pages = 0;
 
-    while (nextPath && pages < 10) {
+    while (nextPath && pages < 20) {
       pages += 1;
       const res: PaginatedSegments = await this.liveFetch<PaginatedSegments>(nextPath);
       for (const s of res.items || []) {

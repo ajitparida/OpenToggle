@@ -21,6 +21,10 @@
   ],
   "rewrites": [
     {
+      "source": "/api/session",
+      "destination": "/api/ld?__route=session"
+    },
+    {
       "source": "/api/ld/(.*)",
       "destination": "/api/ld?__ld_path=$1"
     },

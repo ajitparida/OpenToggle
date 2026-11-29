@@ -3,17 +3,22 @@ import type { Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  ALLOWED_LD_ORIGINS,
+  buildClearSessionCookieHeaders,
+  handleSessionRequest,
+  isHttpsRequest,
+  isValidApiKeyFormat,
+  readSessionFromRequest,
+  verifySameOriginRequest,
+  type LDRegion,
+} from './api/_lib/sessionCrypto';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
-
-const ALLOWED_LD_ORIGINS: Record<string, string> = {
-  us: 'https://app.launchdarkly.com',
-  eu: 'https://app.eu.launchdarkly.com',
-};
 
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']);
 
@@ -39,6 +44,11 @@ async function createServer() {
     res.json({ ok: true });
   });
 
+  // Encrypted HttpOnly session cookie endpoints (GET restore, POST create, PATCH extend, DELETE forget)
+  app.all('/api/session', async (req: Request, res: Response) => {
+    await handleSessionRequest(req, res);
+  });
+
   // Secure LaunchDarkly REST API v2 proxy (Express 4 compatible)
   app.use('/api/ld', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, private');
@@ -52,17 +62,40 @@ async function createServer() {
         return;
       }
 
-      const apiKeyHeader = req.header('x-ld-api-key')?.trim();
-      if (!apiKeyHeader || apiKeyHeader.length > 512 || /[\r\n\x00-\x1f\x7f]/.test(apiKeyHeader)) {
+      if (method !== 'GET') {
+        const csrfCheck = verifySameOriginRequest(req);
+        if (!csrfCheck.ok) {
+          res.status(403).json({ code: 'csrf_rejected', message: csrfCheck.message });
+          return;
+        }
+      }
+
+      // Prefer decrypted HttpOnly session cookie (or sealed header fallback in strict iframes)
+      const { session, hadCookie } = readSessionFromRequest(req);
+      let apiKey = session?.apiKey || '';
+      let regionParam: string = session?.region || (req.header('x-ld-region') || 'us').toLowerCase();
+
+      if (!apiKey) {
+        const headerKey = req.header('x-ld-api-key')?.trim();
+        if (isValidApiKeyFormat(headerKey)) {
+          apiKey = headerKey.trim();
+        }
+      }
+
+      if (!apiKey) {
+        if (hadCookie) {
+          res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttpsRequest(req)));
+        }
         res.status(401).json({
           code: 'unauthorized',
-          message: 'Missing or invalid LaunchDarkly API Access Token.',
+          message: hadCookie
+            ? 'Your saved LaunchDarkly session has expired. Please reconnect your Access Token.'
+            : 'Missing or invalid LaunchDarkly API Access Token.',
         });
         return;
       }
 
-      const regionParam = (req.header('x-ld-region') || 'us').toLowerCase();
-      const baseOrigin = ALLOWED_LD_ORIGINS[regionParam];
+      const baseOrigin = ALLOWED_LD_ORIGINS[regionParam as LDRegion];
       if (!baseOrigin) {
         res.status(400).json({
           code: 'invalid_region',
@@ -122,7 +155,7 @@ async function createServer() {
       }
 
       const headers: Record<string, string> = {
-        Authorization: apiKeyHeader,
+        Authorization: apiKey,
         Accept: 'application/json',
         'LD-API-Version': '20240415',
       };

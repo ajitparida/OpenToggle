@@ -1,16 +1,30 @@
 export type LDRegion = 'us' | 'eu';
 export type WorkspaceMode = 'sandbox' | 'live';
 export type NavSection = 'flags' | 'segments' | 'contexts' | 'audit' | 'projects';
+export type SessionDurationDays = 0 | 1 | 7 | 30;
+export type ExtendDurationDays = 1 | 7 | 30;
 
 export interface CallerIdentity {
   accountId?: string;
   memberId?: string;
+  tokenId?: string;
   tokenName?: string;
   serviceToken?: boolean;
   email?: string;
   firstName?: string;
   lastName?: string;
   role?: string;
+}
+
+export interface SessionInfo {
+  connected: boolean;
+  region?: LDRegion;
+  rememberDays?: SessionDurationDays;
+  expiresAt?: number | null;
+  persistentSecretConfigured: boolean;
+  callerIdentity?: CallerIdentity | null;
+  reason?: 'expired' | 'revoked';
+  sealedSession?: string;
 }
 
 export interface RateLimitInfo {

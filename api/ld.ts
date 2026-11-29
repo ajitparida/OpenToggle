@@ -1,10 +1,16 @@
-import { Buffer } from 'node:buffer';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-
-const ALLOWED_LD_ORIGINS: Record<string, string> = {
-  us: 'https://app.launchdarkly.com',
-  eu: 'https://app.eu.launchdarkly.com',
-};
+import {
+  ALLOWED_LD_ORIGINS,
+  buildClearSessionCookieHeaders,
+  getHeader,
+  handleSessionRequest,
+  isHttpsRequest,
+  isValidApiKeyFormat,
+  readRawRequestBody,
+  readSessionFromRequest,
+  verifySameOriginRequest,
+  type LDRegion,
+} from './_lib/sessionCrypto';
 
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']);
 
@@ -14,17 +20,9 @@ const ALLOWED_CONTENT_TYPES = new Set([
   'application/json-patch+json',
 ]);
 
-const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
-
 type VercelIncomingMessage = IncomingMessage & {
   body?: unknown;
 };
-
-function getHeader(req: IncomingMessage, name: string): string | undefined {
-  const val = req.headers[name.toLowerCase()];
-  if (Array.isArray(val)) return val[0];
-  return val;
-}
 
 function sendJson(res: ServerResponse, status: number, payload: unknown) {
   res.statusCode = status;
@@ -32,30 +30,15 @@ function sendJson(res: ServerResponse, status: number, payload: unknown) {
   res.end(JSON.stringify(payload));
 }
 
-async function readRequestBody(req: VercelIncomingMessage): Promise<string | undefined> {
-  if (req.body !== undefined && req.body !== null) {
-    if (typeof req.body === 'string') return req.body;
-    if (Buffer.isBuffer(req.body)) return req.body.toString('utf8');
-    return JSON.stringify(req.body);
-  }
-
-  const chunks: Buffer[] = [];
-  let totalBytes = 0;
-
-  for await (const chunk of req) {
-    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
-    totalBytes += buf.length;
-    if (totalBytes > MAX_BODY_BYTES) {
-      throw new Error('PAYLOAD_TOO_LARGE');
-    }
-    chunks.push(buf);
-  }
-
-  if (chunks.length === 0) return undefined;
-  return Buffer.concat(chunks).toString('utf8');
-}
-
 export default async function handler(req: VercelIncomingMessage, res: ServerResponse) {
+  const parsedUrl = new URL(req.url || '/', 'http://localhost');
+
+  // Share the same serverless function for /api/session on Vercel so fallback keys stay consistent
+  if (parsedUrl.searchParams.get('__route') === 'session') {
+    await handleSessionRequest(req, res);
+    return;
+  }
+
   res.setHeader('Cache-Control', 'no-store, private');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -71,17 +54,41 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
       return;
     }
 
-    const apiKeyHeader = getHeader(req, 'x-ld-api-key')?.trim();
-    if (!apiKeyHeader || apiKeyHeader.length > 512 || /[\r\n\x00-\x1f\x7f]/.test(apiKeyHeader)) {
+    // Enforce same-origin + custom header check on all state-changing proxy requests
+    if (method !== 'GET') {
+      const csrfCheck = verifySameOriginRequest(req);
+      if (!csrfCheck.ok) {
+        sendJson(res, 403, { code: 'csrf_rejected', message: csrfCheck.message });
+        return;
+      }
+    }
+
+    // Prefer decrypted HttpOnly session cookie (or sealed header fallback in strict iframes)
+    const { session, hadCookie } = readSessionFromRequest(req);
+    let apiKey = session?.apiKey || '';
+    let regionParam: string = session?.region || (getHeader(req, 'x-ld-region') || 'us').toLowerCase();
+
+    if (!apiKey) {
+      const headerKey = getHeader(req, 'x-ld-api-key')?.trim();
+      if (isValidApiKeyFormat(headerKey)) {
+        apiKey = headerKey.trim();
+      }
+    }
+
+    if (!apiKey) {
+      if (hadCookie) {
+        res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttpsRequest(req)));
+      }
       sendJson(res, 401, {
         code: 'unauthorized',
-        message: 'Missing or invalid LaunchDarkly API Access Token.',
+        message: hadCookie
+          ? 'Your saved LaunchDarkly session has expired. Please reconnect your Access Token.'
+          : 'Missing or invalid LaunchDarkly API Access Token.',
       });
       return;
     }
 
-    const regionParam = (getHeader(req, 'x-ld-region') || 'us').toLowerCase();
-    const baseOrigin = ALLOWED_LD_ORIGINS[regionParam];
+    const baseOrigin = ALLOWED_LD_ORIGINS[regionParam as LDRegion];
     if (!baseOrigin) {
       sendJson(res, 400, {
         code: 'invalid_region',
@@ -90,7 +97,6 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
       return;
     }
 
-    const parsedUrl = new URL(req.url || '/', 'http://localhost');
     let rawLdPath = parsedUrl.searchParams.get('__ld_path');
     if (rawLdPath !== null) {
       parsedUrl.searchParams.delete('__ld_path');
@@ -157,7 +163,7 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
     }
 
     const headers: Record<string, string> = {
-      Authorization: apiKeyHeader,
+      Authorization: apiKey,
       Accept: 'application/json',
       'LD-API-Version': '20240415',
     };
@@ -174,7 +180,7 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
     };
 
     if (method !== 'GET' && method !== 'DELETE') {
-      const bodyText = await readRequestBody(req);
+      const bodyText = await readRawRequestBody(req);
       if (bodyText !== undefined && bodyText.length > 0) {
         headers['Content-Type'] = safeContentType;
         fetchInit.body = bodyText;

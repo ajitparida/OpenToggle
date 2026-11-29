@@ -1,6 +1,7 @@
 import { lazy, Suspense, useState } from 'react';
 import { FlagsListView } from './components/FlagsListView';
 import { MobileBottomTabBar, MobileTopHeader } from './components/MobileNavShell';
+import { SessionExpiryBanner } from './components/SessionExpiryBanner';
 import { Sidebar } from './components/Sidebar';
 import { ToastContainer } from './components/ToastContainer';
 import { TopBar } from './components/TopBar';
@@ -142,6 +143,7 @@ function ConsoleShell() {
         {pendingReview && <ReviewSaveModal />}
       </Suspense>
 
+      <SessionExpiryBanner />
       <ToastContainer />
     </div>
   );

@@ -1,0 +1,141 @@
+import { Clock, Loader2, RefreshCw, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { useWorkspace } from '../context/WorkspaceContext';
+import type { ExtendDurationDays } from '../types/launchdarkly';
+
+const WARNING_WINDOW_MS = 5 * 60 * 1000; // 5 minutes before expiration
+const EXTEND_CHOICES: ExtendDurationDays[] = [1, 7, 30];
+
+function formatCountdown(ms: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
+}
+
+export function SessionExpiryBanner() {
+  const { mode, sessionExpiresAt, extendLiveSession, notifySessionExpired, pushToast } =
+    useWorkspace();
+
+  const [now, setNow] = useState<number>(() => Date.now());
+  const [wakeTick, setWakeTick] = useState<number>(0);
+  const [dismissedForExp, setDismissedForExp] = useState<number | null>(null);
+  const [extendingDays, setExtendingDays] = useState<ExtendDurationDays | null>(null);
+
+  useEffect(() => {
+    if (mode !== 'live' || !sessionExpiresAt) return undefined;
+
+    const current = Date.now();
+    setNow(current);
+    const remaining = sessionExpiresAt - current;
+
+    if (remaining <= 0) {
+      notifySessionExpired();
+      return undefined;
+    }
+
+    // If more than 5 minutes remain, schedule a single timer for the exact 5-minute threshold
+    if (remaining > WARNING_WINDOW_MS) {
+      const delay = Math.min(remaining - WARNING_WINDOW_MS, 2_147_483_647);
+      const wakeTimer = window.setTimeout(() => {
+        setNow(Date.now());
+        setWakeTick((t) => t + 1);
+      }, delay);
+      return () => window.clearTimeout(wakeTimer);
+    }
+
+    // Inside the 5-minute pre-expiration window: tick every second locally
+    const interval = window.setInterval(() => {
+      const ts = Date.now();
+      setNow(ts);
+      if (sessionExpiresAt - ts <= 0) {
+        window.clearInterval(interval);
+        notifySessionExpired();
+      }
+    }, 1000);
+
+    return () => window.clearInterval(interval);
+  }, [mode, sessionExpiresAt, wakeTick, notifySessionExpired]);
+
+  if (mode !== 'live' || !sessionExpiresAt) return null;
+
+  const remainingMs = sessionExpiresAt - now;
+  if (remainingMs <= 0 || remainingMs > WARNING_WINDOW_MS) return null;
+  if (dismissedForExp === sessionExpiresAt) return null;
+
+  const handleExtend = async (days: ExtendDurationDays) => {
+    setExtendingDays(days);
+    try {
+      await extendLiveSession(days);
+      setDismissedForExp(null);
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'Could not extend session',
+        description: err instanceof Error ? err.message : 'Please reconnect your Access Token.',
+      });
+    } finally {
+      setExtendingDays(null);
+    }
+  };
+
+  return (
+    <div
+      role="alert"
+      aria-live="polite"
+      className="fixed bottom-[76px] lg:bottom-5 left-3 right-3 sm:left-5 sm:right-auto sm:max-w-md z-50 rounded-2xl border border-amber-300 dark:border-amber-700/80 bg-white dark:bg-[#161B22] shadow-2xl p-4 animate-sheet-up"
+    >
+      <div className="flex items-start gap-3">
+        <div className="w-9 h-9 rounded-xl bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+          <Clock className="w-4.5 h-4.5" />
+        </div>
+
+        <div className="flex-1 min-w-0 space-y-2.5">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                <span>Session expiring in</span>
+                <span className="font-mono tabular-nums text-amber-700 dark:text-amber-300">
+                  {formatCountdown(remainingMs)}
+                </span>
+              </div>
+              <p className="text-[11.5px] text-slate-600 dark:text-slate-400 mt-0.5 leading-snug">
+                Extend your encrypted session without re-entering your LaunchDarkly token.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDismissedForExp(sessionExpiresAt)}
+              aria-label="Dismiss expiration warning"
+              className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            {EXTEND_CHOICES.map((days) => {
+              const busy = extendingDays === days;
+              return (
+                <button
+                  key={days}
+                  type="button"
+                  disabled={extendingDays !== null}
+                  onClick={() => void handleExtend(days)}
+                  className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#18181B] hover:bg-[#27272A] dark:bg-white dark:text-slate-900 dark:hover:bg-slate-100 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 transition-colors"
+                >
+                  {busy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3 h-3" />
+                  )}
+                  <span>+{days} {days === 1 ? 'day' : 'days'}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
