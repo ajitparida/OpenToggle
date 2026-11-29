@@ -22,26 +22,55 @@ export function TopBar({ onPrimaryAction, primaryActionLabel }: TopBarProps) {
     activeEnvironment,
     setActiveEnvKey,
     activeNav,
+    selectedFlagKey,
+    setSelectedFlagKey,
   } = useWorkspace();
 
-  const showEnvPicker = (activeNav === 'segments' || activeNav === 'contexts') && (activeProject?.environments.length || 0) > 0;
+  const showEnvPicker =
+    (activeNav === 'segments' || activeNav === 'contexts') &&
+    (activeProject?.environments.length || 0) > 0;
+  const showOnMobile = showEnvPicker || Boolean(onPrimaryAction && primaryActionLabel);
 
   return (
-    <header className="min-h-[48px] px-4 lg:px-6 py-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1117] flex items-center justify-between gap-3 lg:sticky lg:top-0 z-10">
-      <div className="flex items-center gap-2.5 text-sm min-w-0">
+    <header
+      className={`${
+        showOnMobile ? 'flex' : 'hidden lg:flex'
+      } min-h-[48px] px-4 lg:px-6 py-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1117] items-center justify-between gap-3 lg:sticky lg:top-0 z-20`}
+    >
+      <div className="flex items-center gap-2 text-sm min-w-0">
         <span className="hidden lg:inline text-slate-500 dark:text-slate-400 truncate max-w-[180px]">
           {activeProject?.name || 'Workspace'}
         </span>
         <span className="hidden lg:inline text-slate-300 dark:text-slate-600" aria-hidden="true">
           /
         </span>
-        <span className="font-display font-semibold text-slate-900 dark:text-white whitespace-nowrap shrink-0">
-          {NAV_TITLES[activeNav] || 'Workspace'}
-        </span>
+        {activeNav === 'flags' && selectedFlagKey ? (
+          <>
+            <button
+              type="button"
+              onClick={() => setSelectedFlagKey(null)}
+              className="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              Flags
+            </button>
+            <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">
+              /
+            </span>
+            <span className="font-mono text-xs font-semibold text-slate-900 dark:text-white truncate max-w-[260px]">
+              {selectedFlagKey}
+            </span>
+          </>
+        ) : (
+          <span className="font-display font-semibold text-slate-900 dark:text-white whitespace-nowrap shrink-0">
+            {NAV_TITLES[activeNav] || 'Workspace'}
+          </span>
+        )}
       </div>
 
       <div className="flex items-center gap-2.5 shrink-0">
-        <ApiStatusIndicator />
+        <div className="hidden lg:block">
+          <ApiStatusIndicator />
+        </div>
 
         {showEnvPicker && activeEnvironment && (
           <div className="relative flex items-center">

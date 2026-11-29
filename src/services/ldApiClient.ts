@@ -366,8 +366,42 @@ export class LaunchDarklyClient {
         };
       }
 
-      const payload = (await res.json()) as ApiHealthResult;
-      this.emitApiLatency('GET', payload.endpoint, payload.latencyMs || latencyMs, payload.httpStatus, payload.ok);
+      const raw = (await res.json()) as Partial<ApiHealthResult> | null;
+      const validStatuses = new Set(['operational', 'degraded', 'unauthorized', 'unreachable']);
+      const normalizedStatus: ApiHealthResult['status'] =
+        raw?.status && validStatuses.has(raw.status)
+          ? raw.status
+          : raw?.ok
+            ? 'operational'
+            : 'unreachable';
+      const normalizedEndpoint =
+        typeof raw?.endpoint === 'string' && raw.endpoint
+          ? raw.endpoint
+          : this.config.mode === 'live'
+            ? '/api/v2/caller-identity'
+            : '/api/v2/public-ip-list';
+      const normalizedLatency =
+        typeof raw?.latencyMs === 'number' && Number.isFinite(raw.latencyMs) && raw.latencyMs > 0
+          ? Math.round(raw.latencyMs)
+          : latencyMs;
+      const payload: ApiHealthResult = {
+        ok: Boolean(raw?.ok ?? normalizedStatus === 'operational'),
+        status: normalizedStatus,
+        region: raw?.region === 'eu' ? 'eu' : region,
+        host: typeof raw?.host === 'string' && raw.host ? raw.host : fallbackHost,
+        endpoint: normalizedEndpoint,
+        authenticated: Boolean(raw?.authenticated ?? this.config.mode === 'live'),
+        httpStatus: typeof raw?.httpStatus === 'number' ? raw.httpStatus : res.status,
+        latencyMs: normalizedLatency,
+        checkedAt: typeof raw?.checkedAt === 'number' ? raw.checkedAt : checkedAt,
+        message:
+          typeof raw?.message === 'string' && raw.message
+            ? raw.message
+            : normalizedStatus === 'operational'
+              ? 'LaunchDarkly REST API is reachable and responding normally.'
+              : 'Unable to verify LaunchDarkly REST API status.',
+      };
+      this.emitApiLatency('GET', payload.endpoint, payload.latencyMs, payload.httpStatus, payload.ok);
       return payload;
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -813,10 +847,17 @@ export class LaunchDarklyClient {
     if (this.config.mode === 'sandbox') {
       return sandboxEngine.createSegment(projectKey, environmentKey, input);
     }
-    return this.liveFetch<Segment>(
+    const created = await this.liveFetch<Segment>(
       `/segments/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}`,
       { method: 'POST', body: input }
     );
+    return {
+      ...created,
+      tags: created.tags || [],
+      included: created.included || [],
+      excluded: created.excluded || [],
+      rules: created.rules || [],
+    };
   }
 
   async updateSegment(
@@ -840,7 +881,7 @@ export class LaunchDarklyClient {
       ops.push({ op: 'replace', path: '/excluded', value: updated.excluded });
     if (updated.rules !== undefined) ops.push({ op: 'replace', path: '/rules', value: updated.rules });
 
-    return this.liveFetch<Segment>(
+    const saved = await this.liveFetch<Segment>(
       `/segments/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}/${encodeURIComponent(segmentKey)}`,
       {
         method: 'PATCH',
@@ -848,6 +889,13 @@ export class LaunchDarklyClient {
         body: { comment: comment || '', patch: ops },
       }
     );
+    return {
+      ...saved,
+      tags: saved.tags || [],
+      included: saved.included || [],
+      excluded: saved.excluded || [],
+      rules: saved.rules || [],
+    };
   }
 
   async deleteSegment(projectKey: string, environmentKey: string, segmentKey: string): Promise<void> {

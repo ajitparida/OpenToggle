@@ -48,7 +48,7 @@ export function ContextsView() {
     setError(null);
     try {
       const [ctxList, flagList, segList] = await Promise.all([
-        client.listContexts(activeProjectKey, activeEnvKey, mode === 'live' ? search : undefined),
+        client.listContexts(activeProjectKey, activeEnvKey),
         client.listFlags(activeProjectKey, activeEnvKey),
         client.listSegments(activeProjectKey, activeEnvKey).catch(() => []),
       ]);
@@ -63,7 +63,7 @@ export function ContextsView() {
     } finally {
       setLoading(false);
     }
-  }, [client, activeProjectKey, activeEnvKey, mode, search]);
+  }, [client, activeProjectKey, activeEnvKey]);
 
   useEffect(() => {
     void loadData();
@@ -389,10 +389,15 @@ export function ContextsView() {
                       segments,
                       flags
                     );
-                    const cfg = flag.environments[activeEnvKey];
-                    const explicitTarget = cfg?.targets.find(
+                    const cfg = flag.environments?.[activeEnvKey];
+                    const allTargets = [
+                      ...(cfg?.targets || []),
+                      ...(cfg?.contextTargets || []),
+                    ];
+                    const explicitTarget = allTargets.find(
                       (t) =>
                         (!t.contextKind || t.contextKind === selectedContext.kind) &&
+                        Array.isArray(t.values) &&
                         t.values.includes(selectedContext.key)
                     );
 

@@ -59,9 +59,6 @@ function ConsoleShell() {
   const [createSegmentOpen, setCreateSegmentOpen] = useState(false);
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
 
-  // Secondary views (Segments, Contexts, Projects) use TopBar for environment selector & primary CTA.
-  const showTopBar = activeNav === 'segments' || activeNav === 'contexts' || activeNav === 'projects';
-
   const primaryAction =
     activeNav === 'segments'
       ? { label: 'Create segment', onClick: () => setCreateSegmentOpen(true) }
@@ -82,12 +79,10 @@ function ConsoleShell() {
           onCreateProject={() => setCreateProjectOpen(true)}
         />
 
-        {showTopBar && (
-          <TopBar
-            primaryActionLabel={primaryAction?.label}
-            onPrimaryAction={primaryAction?.onClick}
-          />
-        )}
+        <TopBar
+          primaryActionLabel={primaryAction?.label}
+          onPrimaryAction={primaryAction?.onClick}
+        />
 
         <main className="flex-1 min-w-0 flex flex-col pb-[76px] lg:pb-0">
           {activeNav === 'flags' &&

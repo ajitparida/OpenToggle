@@ -18,6 +18,7 @@ import { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { NavSection } from '../types/launchdarkly';
 import { getInitials } from '../utils/formatters';
+import { ApiStatusIndicator } from './ApiStatusIndicator';
 
 interface MobileTopHeaderProps {
   onCreateFlag: () => void;
@@ -142,8 +143,10 @@ export function MobileTopHeader({
           )}
         </div>
 
-        {/* Right: Quick Search + Contextual Create */}
-        <div className="flex items-center gap-0.5 shrink-0">
+        {/* Right: API Status + Quick Search + Contextual Create */}
+        <div className="flex items-center gap-1 shrink-0">
+          <ApiStatusIndicator compact />
+
           <button
             type="button"
             onClick={() => setCommandPaletteOpen(true)}

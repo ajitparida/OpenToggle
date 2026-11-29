@@ -1,10 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, KeyRound, RefreshCw, WifiOff } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { ApiHealthResult, ApiHealthStatus } from '../types/launchdarkly';
+import type { ApiHealthStatus } from '../types/launchdarkly';
 
-const POLL_INTERVAL_MS = 60_000;
-const STALE_REFOCUS_MS = 30_000;
 const MAX_LATENCY_WINDOW = 5;
 
 type LatencyTier = 'fast' | 'moderate' | 'slow';
@@ -52,96 +50,72 @@ function formatRelativeAge(timestamp: number | null, now: number): string {
   return `${diffHr}h ago`;
 }
 
-export function ApiStatusIndicator() {
-  const { client, mode, region, sessionRestoring, recentApiLatencies, openConnectionModal } =
-    useWorkspace();
+const STATUS_META: Record<
+  ApiHealthStatus,
+  {
+    shortLabel: string;
+    compactLabel: string;
+    headline: string;
+    dotClass: string;
+    textClass: string;
+  }
+> = {
+  checking: {
+    shortLabel: 'Checking API',
+    compactLabel: 'API',
+    headline: 'Checking LaunchDarkly API',
+    dotClass: 'bg-slate-400 dark:bg-slate-500',
+    textClass: 'text-slate-600 dark:text-slate-300',
+  },
+  operational: {
+    shortLabel: 'API Online',
+    compactLabel: 'Online',
+    headline: 'LaunchDarkly API Operational',
+    dotClass: 'bg-[#16A34A]',
+    textClass: 'text-slate-700 dark:text-slate-200',
+  },
+  degraded: {
+    shortLabel: 'API Degraded',
+    compactLabel: 'Slow',
+    headline: 'LaunchDarkly API Degraded',
+    dotClass: 'bg-[#D97706]',
+    textClass: 'text-amber-700 dark:text-amber-300',
+  },
+  unauthorized: {
+    shortLabel: 'Token Rejected',
+    compactLabel: 'Auth',
+    headline: 'API Reachable · Auth Error',
+    dotClass: 'bg-[#D97706]',
+    textClass: 'text-amber-700 dark:text-amber-300',
+  },
+  unreachable: {
+    shortLabel: 'API Offline',
+    compactLabel: 'Offline',
+    headline: 'LaunchDarkly API Unreachable',
+    dotClass: 'bg-[#DC2626]',
+    textClass: 'text-rose-700 dark:text-rose-300',
+  },
+};
 
-  const [health, setHealth] = useState<ApiHealthResult | null>(null);
-  const [checking, setChecking] = useState<boolean>(true);
-  const [browserOffline, setBrowserOffline] = useState<boolean>(
-    typeof navigator !== 'undefined' ? !navigator.onLine : false
-  );
+interface ApiStatusIndicatorProps {
+  compact?: boolean;
+}
+
+export function ApiStatusIndicator({ compact = false }: ApiStatusIndicatorProps) {
+  const {
+    mode,
+    region,
+    recentApiLatencies,
+    apiHealth: health,
+    apiHealthChecking: checking,
+    browserOffline,
+    checkApiHealthNow,
+    openConnectionModal,
+  } = useWorkspace();
+
   const [popoverOpen, setPopoverOpen] = useState<boolean>(false);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
-
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const lastCheckedRef = useRef<number>(0);
-
-  const runHealthCheck = useCallback(async () => {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      setBrowserOffline(true);
-      setChecking(false);
-      return;
-    }
-
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    setChecking(true);
-    try {
-      const result = await client.checkApiHealth(controller.signal);
-      if (controller.signal.aborted) return;
-      setBrowserOffline(false);
-      setHealth(result);
-      lastCheckedRef.current = result.checkedAt;
-      setNowTick(Date.now());
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        return;
-      }
-    } finally {
-      if (abortRef.current === controller) {
-        setChecking(false);
-      }
-    }
-  }, [client]);
-
-  // Run initial check and periodic 60s polling while tab is visible
-  useEffect(() => {
-    if (sessionRestoring) return undefined;
-
-    void runHealthCheck();
-
-    const intervalId = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void runHealthCheck();
-      }
-    }, POLL_INTERVAL_MS);
-
-    const handleVisibilityChange = () => {
-      if (
-        document.visibilityState === 'visible' &&
-        Date.now() - lastCheckedRef.current >= STALE_REFOCUS_MS
-      ) {
-        void runHealthCheck();
-      }
-    };
-
-    const handleOnline = () => {
-      setBrowserOffline(false);
-      void runHealthCheck();
-    };
-
-    const handleOffline = () => {
-      abortRef.current?.abort();
-      setBrowserOffline(true);
-      setChecking(false);
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-
-    return () => {
-      window.clearInterval(intervalId);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
-      abortRef.current?.abort();
-    };
-  }, [sessionRestoring, mode, region, runHealthCheck]);
 
   // Refresh the "Last checked" relative counter while the popover is open
   useEffect(() => {
@@ -199,52 +173,12 @@ export function ApiStatusIndicator() {
 
   const effectiveStatus: ApiHealthStatus = browserOffline
     ? 'unreachable'
-    : health
+    : health?.status && health.status in STATUS_META
       ? health.status
       : 'checking';
 
-  const statusMeta: Record<
-    ApiHealthStatus,
-    {
-      shortLabel: string;
-      headline: string;
-      dotClass: string;
-      textClass: string;
-    }
-  > = {
-    checking: {
-      shortLabel: 'Checking API',
-      headline: 'Checking LaunchDarkly API',
-      dotClass: 'bg-slate-400 dark:bg-slate-500',
-      textClass: 'text-slate-600 dark:text-slate-300',
-    },
-    operational: {
-      shortLabel: 'API Online',
-      headline: 'LaunchDarkly API Operational',
-      dotClass: 'bg-[#16A34A]',
-      textClass: 'text-slate-700 dark:text-slate-200',
-    },
-    degraded: {
-      shortLabel: 'API Degraded',
-      headline: 'LaunchDarkly API Degraded',
-      dotClass: 'bg-[#D97706]',
-      textClass: 'text-amber-700 dark:text-amber-300',
-    },
-    unauthorized: {
-      shortLabel: 'Token Rejected',
-      headline: 'API Reachable · Auth Error',
-      dotClass: 'bg-[#D97706]',
-      textClass: 'text-amber-700 dark:text-amber-300',
-    },
-    unreachable: {
-      shortLabel: 'API Offline',
-      headline: browserOffline ? 'Browser Offline' : 'LaunchDarkly API Unreachable',
-      dotClass: 'bg-[#DC2626]',
-      textClass: 'text-rose-700 dark:text-rose-300',
-    },
-  };
-
-  const meta = statusMeta[effectiveStatus];
+  const meta = STATUS_META[effectiveStatus] ?? STATUS_META.checking;
+  const headline = browserOffline ? 'Browser Offline' : meta.headline;
   const avgTierMeta = latencyStats.tier ? getLatencyTierMeta(latencyStats.tier) : null;
   const displayHost =
     health?.host || (region === 'eu' ? 'app.eu.launchdarkly.com' : 'app.launchdarkly.com');
@@ -274,33 +208,39 @@ export function ApiStatusIndicator() {
         aria-expanded={popoverOpen}
         aria-haspopup="dialog"
         aria-label={`LaunchDarkly REST API status: ${meta.shortLabel}. ${latencySummaryTitle}`}
-        title={`${meta.headline} (${displayHost}) · ${latencySummaryTitle}`}
-        className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#111827] hover:bg-slate-50 dark:hover:bg-slate-800/70 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#405BFF]"
+        title={`${headline} (${displayHost}) · ${latencySummaryTitle}`}
+        className={
+          compact
+            ? 'min-h-[38px] inline-flex items-center gap-1.5 px-2 py-1 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#111827] active:bg-slate-100 dark:active:bg-slate-800 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#405BFF]'
+            : 'inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#111827] hover:bg-slate-50 dark:hover:bg-slate-800/70 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#405BFF]'
+        }
       >
         <span
           className={`w-2 h-2 rounded-full shrink-0 ${meta.dotClass}`}
           aria-hidden="true"
         />
-        <span className={`${meta.textClass} hidden sm:inline`}>{meta.shortLabel}</span>
-        <span className={`${meta.textClass} sm:hidden`}>
-          {effectiveStatus === 'operational'
-            ? 'Online'
-            : effectiveStatus === 'unreachable'
-              ? 'Offline'
-              : effectiveStatus === 'checking'
-                ? 'API'
-                : 'Issue'}
-        </span>
-        {!browserOffline && latencyStats.avgMs !== null && (
+        {compact ? (
           <>
-            <span className="hidden md:inline text-slate-300 dark:text-slate-600" aria-hidden="true">
-              ·
-            </span>
-            <span
-              className={`hidden md:inline font-mono tabular-nums text-[11px] ${triggerAvgColor}`}
-            >
-              avg {latencyStats.avgMs}ms
-            </span>
+            <span className={meta.textClass}>{meta.compactLabel}</span>
+            {!browserOffline && latencyStats.avgMs !== null && (
+              <span className={`font-mono tabular-nums text-[10.5px] ${triggerAvgColor}`}>
+                {latencyStats.avgMs}ms
+              </span>
+            )}
+          </>
+        ) : (
+          <>
+            <span className={meta.textClass}>{meta.shortLabel}</span>
+            {!browserOffline && latencyStats.avgMs !== null && (
+              <>
+                <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">
+                  ·
+                </span>
+                <span className={`font-mono tabular-nums text-[11px] ${triggerAvgColor}`}>
+                  avg {latencyStats.avgMs}ms
+                </span>
+              </>
+            )}
           </>
         )}
       </button>
@@ -309,7 +249,7 @@ export function ApiStatusIndicator() {
         <div
           role="dialog"
           aria-label="LaunchDarkly REST API connectivity and latency details"
-          className="absolute right-0 mt-2 w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-lg z-30 p-4 text-left"
+          className="absolute right-0 mt-2 w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-lg z-40 p-4 text-left"
         >
           <div className="flex items-start gap-2.5">
             <div className="mt-0.5 shrink-0">
@@ -327,7 +267,7 @@ export function ApiStatusIndicator() {
             </div>
             <div className="min-w-0 flex-1">
               <div className="text-xs font-semibold text-slate-900 dark:text-white leading-snug">
-                {meta.headline}
+                {headline}
               </div>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                 {displayMessage}
@@ -458,7 +398,7 @@ export function ApiStatusIndicator() {
           <div className="mt-3.5 pt-3 border-t border-slate-100 dark:border-slate-800/90 flex items-center justify-between gap-2">
             <button
               type="button"
-              onClick={() => void runHealthCheck()}
+              onClick={() => void checkApiHealthNow()}
               disabled={checking}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#405BFF]"
             >

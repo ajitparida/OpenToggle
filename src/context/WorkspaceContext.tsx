@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { LaunchDarklyClient } from '../services/ldApiClient';
 import { sandboxEngine } from '../services/sandboxEngine';
 import type {
+  ApiHealthResult,
   ApiLatencySample,
   CallerIdentity,
   Environment,
@@ -44,6 +45,10 @@ interface WorkspaceContextValue {
   callerIdentity: CallerIdentity | null;
   rateLimit: RateLimitInfo | null;
   recentApiLatencies: ApiLatencySample[];
+  apiHealth: ApiHealthResult | null;
+  apiHealthChecking: boolean;
+  browserOffline: boolean;
+  checkApiHealthNow: () => Promise<void>;
   client: LaunchDarklyClient;
   theme: 'light' | 'dark';
   toggleTheme: () => void;
@@ -141,6 +146,11 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   const [callerIdentity, setCallerIdentity] = useState<CallerIdentity | null>(SANDBOX_IDENTITY);
   const [rateLimit, setRateLimit] = useState<RateLimitInfo | null>(null);
   const [recentApiLatencies, setRecentApiLatencies] = useState<ApiLatencySample[]>([]);
+  const [apiHealth, setApiHealth] = useState<ApiHealthResult | null>(null);
+  const [apiHealthChecking, setApiHealthChecking] = useState<boolean>(true);
+  const [browserOffline, setBrowserOffline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? !navigator.onLine : false
+  );
 
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [projects, setProjects] = useState<Project[]>([]);
@@ -168,6 +178,8 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
   // Holds only the opaque server-encrypted AES-256-GCM blob in memory as iframe fallback (never raw API key, never persisted in storage)
   const sealedSessionRef = useRef<string | undefined>(undefined);
+  const healthAbortRef = useRef<AbortController | null>(null);
+  const lastHealthCheckedRef = useRef<number>(0);
 
   const postSessionSync = useCallback((msg: SessionSyncMessage) => {
     try {
@@ -388,6 +400,80 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       cancelled = true;
     };
   }, [handleSessionExpired, handleSessionRefreshed, recordApiLatency, pushToast]);
+
+  const checkApiHealthNow = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setBrowserOffline(true);
+      setApiHealthChecking(false);
+      return;
+    }
+
+    healthAbortRef.current?.abort();
+    const controller = new AbortController();
+    healthAbortRef.current = controller;
+
+    setApiHealthChecking(true);
+    try {
+      const result = await clientRef.current.checkApiHealth(controller.signal);
+      if (controller.signal.aborted) return;
+      setBrowserOffline(false);
+      setApiHealth(result);
+      lastHealthCheckedRef.current = result.checkedAt;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+    } finally {
+      if (healthAbortRef.current === controller) {
+        setApiHealthChecking(false);
+      }
+    }
+  }, []);
+
+  // Periodic LaunchDarkly REST API health polling (single app-wide poller across all tabs)
+  useEffect(() => {
+    if (sessionRestoring) return undefined;
+
+    void checkApiHealthNow();
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void checkApiHealthNow();
+      }
+    }, 60_000);
+
+    const handleVisibilityChange = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        Date.now() - lastHealthCheckedRef.current >= 30_000
+      ) {
+        void checkApiHealthNow();
+      }
+    };
+
+    const handleOnline = () => {
+      setBrowserOffline(false);
+      void checkApiHealthNow();
+    };
+
+    const handleOffline = () => {
+      healthAbortRef.current?.abort();
+      setBrowserOffline(true);
+      setApiHealthChecking(false);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      healthAbortRef.current?.abort();
+    };
+  }, [sessionRestoring, mode, region, sessionVersion, checkApiHealthNow]);
 
   // Global Cmd+K / Ctrl+K shortcut for Command Palette
   useEffect(() => {
@@ -761,6 +847,10 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       callerIdentity,
       rateLimit,
       recentApiLatencies,
+      apiHealth,
+      apiHealthChecking,
+      browserOffline,
+      checkApiHealthNow,
       client: clientRef.current,
       theme,
       toggleTheme,
@@ -819,6 +909,10 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       callerIdentity,
       rateLimit,
       recentApiLatencies,
+      apiHealth,
+      apiHealthChecking,
+      browserOffline,
+      checkApiHealthNow,
       theme,
       toggleTheme,
       projects,
