@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { handleHealthCheckRequest } from './api/_lib/healthCheck.js';
 import {
   ALLOWED_LD_ORIGINS,
   buildClearSessionCookieHeaders,
@@ -51,9 +52,8 @@ async function createServer() {
   });
   app.use(express.json({ limit: '2mb', type: ['application/json', 'application/*+json'] }));
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true });
+  app.get('/api/health', async (req: Request, res: Response) => {
+    await handleHealthCheckRequest(req, res);
   });
 
   // Encrypted HttpOnly session cookie endpoints (GET restore, POST create, PATCH extend, DELETE forget)

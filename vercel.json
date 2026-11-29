@@ -35,6 +35,10 @@
       "destination": "/api/ld?__route=session"
     },
     {
+      "source": "/api/health",
+      "destination": "/api/ld?__route=health"
+    },
+    {
       "source": "/api/ld/(.*)",
       "destination": "/api/ld?__ld_path=$1"
     },

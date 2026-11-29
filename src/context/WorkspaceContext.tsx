@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { LaunchDarklyClient } from '../services/ldApiClient';
 import { sandboxEngine } from '../services/sandboxEngine';
 import type {
+  ApiLatencySample,
   CallerIdentity,
   Environment,
   ExtendDurationDays,
@@ -42,6 +43,7 @@ interface WorkspaceContextValue {
   persistentSecretConfigured: boolean;
   callerIdentity: CallerIdentity | null;
   rateLimit: RateLimitInfo | null;
+  recentApiLatencies: ApiLatencySample[];
   client: LaunchDarklyClient;
   theme: 'light' | 'dark';
   toggleTheme: () => void;
@@ -138,6 +140,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   const [persistentSecretConfigured, setPersistentSecretConfigured] = useState<boolean>(true);
   const [callerIdentity, setCallerIdentity] = useState<CallerIdentity | null>(SANDBOX_IDENTITY);
   const [rateLimit, setRateLimit] = useState<RateLimitInfo | null>(null);
+  const [recentApiLatencies, setRecentApiLatencies] = useState<ApiLatencySample[]>([]);
 
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [projects, setProjects] = useState<Project[]>([]);
@@ -186,6 +189,10 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const recordApiLatency = useCallback((sample: ApiLatencySample) => {
+    setRecentApiLatencies((prev) => [sample, ...prev].slice(0, 5));
+  }, []);
+
   const resetToSandboxLocal = useCallback(() => {
     sealedSessionRef.current = undefined;
     queryCache.clear();
@@ -194,18 +201,20 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       region: 'us',
       sealedSession: undefined,
       onRateLimit: (info) => setRateLimit(info),
+      onApiLatency: recordApiLatency,
     });
     setMode('sandbox');
     setSessionExpiresAt(null);
     setSessionMaxExpiresAt(null);
     setSessionIdleExpiresAt(null);
     setRateLimit(null);
+    setRecentApiLatencies([]);
     setCallerIdentity(SANDBOX_IDENTITY);
     setSelectedFlagKey(null);
     setActiveProjectKeyState('');
     setActiveEnvKeyState('');
     setSessionVersion((v) => v + 1);
-  }, []);
+  }, [recordApiLatency]);
 
   const handleSessionExpired = useCallback(
     (details?: { code?: string; message?: string }) => {
@@ -243,6 +252,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       onRateLimit: (info) => setRateLimit(info),
       onSessionExpired: handleSessionExpired,
       onSessionRefreshed: handleSessionRefreshed,
+      onApiLatency: recordApiLatency,
     })
   );
 
@@ -253,6 +263,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     onRateLimit: (info) => setRateLimit(info),
     onSessionExpired: mode === 'live' ? handleSessionExpired : undefined,
     onSessionRefreshed: mode === 'live' ? handleSessionRefreshed : undefined,
+    onApiLatency: recordApiLatency,
   });
 
   // Sync disconnect, expiration, connection, and extensions immediately across all open browser tabs
@@ -292,7 +303,9 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
           onRateLimit: (rl) => setRateLimit(rl),
           onSessionExpired: handleSessionExpired,
           onSessionRefreshed: handleSessionRefreshed,
+          onApiLatency: recordApiLatency,
         });
+        setRecentApiLatencies([]);
         setRegion(data.region);
         setMode('live');
         setSessionExpiresAt(data.expiresAt);
@@ -312,7 +325,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         broadcastChannelRef.current = null;
       }
     };
-  }, [resetToSandboxLocal, handleSessionExpired, handleSessionRefreshed, pushToast]);
+  }, [resetToSandboxLocal, handleSessionExpired, handleSessionRefreshed, recordApiLatency, pushToast]);
 
   // Restore server-encrypted HttpOnly cookie session automatically on startup
   useEffect(() => {
@@ -333,7 +346,9 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
             onRateLimit: (rl) => setRateLimit(rl),
             onSessionExpired: handleSessionExpired,
             onSessionRefreshed: handleSessionRefreshed,
+            onApiLatency: recordApiLatency,
           });
+          setRecentApiLatencies([]);
           setRegion(info.region);
           setMode('live');
           setSessionExpiresAt(info.expiresAt ?? null);
@@ -372,7 +387,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [handleSessionExpired, handleSessionRefreshed, pushToast]);
+  }, [handleSessionExpired, handleSessionRefreshed, recordApiLatency, pushToast]);
 
   // Global Cmd+K / Ctrl+K shortcut for Command Palette
   useEffect(() => {
@@ -497,9 +512,11 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         onRateLimit: (info) => setRateLimit(info),
         onSessionExpired: handleSessionExpired,
         onSessionRefreshed: handleSessionRefreshed,
+        onApiLatency: recordApiLatency,
       });
       const resolvedIdentity = sessionInfo.callerIdentity ?? { tokenName: 'Connected Access Token' };
       const resolvedRememberDays = sessionInfo.rememberDays ?? rememberDays;
+      setRecentApiLatencies([]);
       setRegion(newRegion);
       setMode('live');
       setSessionExpiresAt(sessionInfo.expiresAt ?? null);
@@ -538,7 +555,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
           : durationSummary,
       });
     },
-    [handleSessionExpired, handleSessionRefreshed, postSessionSync, pushToast]
+    [handleSessionExpired, handleSessionRefreshed, recordApiLatency, postSessionSync, pushToast]
   );
 
   const extendLiveSession = useCallback(
@@ -554,6 +571,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         onRateLimit: (info) => setRateLimit(info),
         onSessionExpired: handleSessionExpired,
         onSessionRefreshed: handleSessionRefreshed,
+        onApiLatency: recordApiLatency,
       });
       const resolvedRememberDays = sessionInfo.rememberDays ?? extendDays;
       setSessionExpiresAt(sessionInfo.expiresAt ?? null);
@@ -583,7 +601,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         description: 'Encrypted HttpOnly session cookie refreshed without re-entering your token.',
       });
     },
-    [region, callerIdentity, handleSessionExpired, handleSessionRefreshed, postSessionSync, pushToast]
+    [region, callerIdentity, handleSessionExpired, handleSessionRefreshed, recordApiLatency, postSessionSync, pushToast]
   );
 
   const disconnectToSandbox = useCallback(async () => {
@@ -742,6 +760,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       persistentSecretConfigured,
       callerIdentity,
       rateLimit,
+      recentApiLatencies,
       client: clientRef.current,
       theme,
       toggleTheme,
@@ -799,6 +818,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       persistentSecretConfigured,
       callerIdentity,
       rateLimit,
+      recentApiLatencies,
       theme,
       toggleTheme,
       projects,

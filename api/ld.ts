@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { handleHealthCheckRequest } from './_lib/healthCheck.js';
 import {
   ALLOWED_LD_ORIGINS,
   buildClearSessionCookieHeaders,
@@ -44,9 +45,14 @@ function sendJson(res: ServerResponse, status: number, payload: unknown) {
 export default async function handler(req: VercelIncomingMessage, res: ServerResponse) {
   const parsedUrl = new URL(req.url || '/', 'http://localhost');
 
-  // Share the same serverless function for /api/session on Vercel so fallback keys stay consistent
+  // Share the same serverless function for /api/session and /api/health on Vercel
   if (parsedUrl.searchParams.get('__route') === 'session' || parsedUrl.pathname === '/api/session') {
     await handleSessionRequest(req, res);
+    return;
+  }
+
+  if (parsedUrl.searchParams.get('__route') === 'health' || parsedUrl.pathname === '/api/health') {
+    await handleHealthCheckRequest(req, res);
     return;
   }
 

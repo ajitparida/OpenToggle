@@ -1,6 +1,7 @@
 import { ChevronDown, Plus } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { normalizeHexColor } from '../utils/formatters';
+import { ApiStatusIndicator } from './ApiStatusIndicator';
 
 interface TopBarProps {
   onPrimaryAction?: () => void;
@@ -40,6 +41,8 @@ export function TopBar({ onPrimaryAction, primaryActionLabel }: TopBarProps) {
       </div>
 
       <div className="flex items-center gap-2.5 shrink-0">
+        <ApiStatusIndicator />
+
         {showEnvPicker && activeEnvironment && (
           <div className="relative flex items-center">
             <span

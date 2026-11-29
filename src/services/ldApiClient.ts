@@ -1,4 +1,6 @@
 import type {
+  ApiHealthResult,
+  ApiLatencySample,
   AuditLogEntry,
   ContextInstance,
   CreateEnvironmentInput,
@@ -51,6 +53,7 @@ export interface LDClientConfig {
   onRateLimit?: (info: RateLimitInfo) => void;
   onSessionExpired?: (details?: { code?: string; message?: string }) => void;
   onSessionRefreshed?: (update: { expiresAt?: number; sealedSession?: string }) => void;
+  onApiLatency?: (sample: ApiLatencySample) => void;
 }
 
 export class LaunchDarklyApiError extends Error {
@@ -76,6 +79,32 @@ export class LaunchDarklyClient {
     this.config = config;
   }
 
+  private getNowMs(): number {
+    return typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  }
+
+  private emitApiLatency(
+    method: string,
+    endpoint: string,
+    durationMs: number,
+    status: number | null,
+    ok: boolean
+  ) {
+    if (!this.config.onApiLatency) return;
+    const now = Date.now();
+    this.config.onApiLatency({
+      id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
+      method: method.toUpperCase(),
+      endpoint,
+      durationMs: Math.max(1, Math.round(durationMs)),
+      status,
+      ok,
+      timestamp: now,
+    });
+  }
+
   private async liveFetch<T>(
     path: string,
     options?: {
@@ -85,6 +114,8 @@ export class LaunchDarklyClient {
       beta?: boolean;
     }
   ): Promise<T> {
+    const methodLabel = (options?.method || 'GET').toUpperCase();
+    const cleanResource = path.split('?')[0];
     const headers: Record<string, string> = {
       ...buildBaseClientHeaders(),
       'X-LD-Region': this.config.region,
@@ -104,12 +135,23 @@ export class LaunchDarklyClient {
       headers['X-LD-Beta'] = 'true';
     }
 
-    const res = await fetch(`/api/ld${path}`, {
-      method: options?.method || 'GET',
-      credentials: 'include',
-      headers,
-      body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
-    });
+    const startedAt = this.getNowMs();
+    let res: Response;
+    try {
+      res = await fetch(`/api/ld${path}`, {
+        method: methodLabel,
+        credentials: 'include',
+        headers,
+        body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
+      });
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        this.emitApiLatency(methodLabel, cleanResource, this.getNowMs() - startedAt, null, false);
+      }
+      throw err;
+    }
+
+    this.emitApiLatency(methodLabel, cleanResource, this.getNowMs() - startedAt, res.status, res.ok);
 
     const refreshedSealed = res.headers.get('x-ld-session-refresh') || undefined;
     const refreshedExpiresAtRaw = res.headers.get('x-ld-session-expires-at');
@@ -275,6 +317,82 @@ export class LaunchDarklyClient {
       credentials: 'include',
       headers: buildBaseClientHeaders(),
     });
+  }
+
+  async checkApiHealth(signal?: AbortSignal): Promise<ApiHealthResult> {
+    const region = this.config.region;
+    const fallbackHost = region === 'eu' ? 'app.eu.launchdarkly.com' : 'app.launchdarkly.com';
+    const headers: Record<string, string> = {
+      ...buildBaseClientHeaders(),
+    };
+    if (this.config.mode === 'live' && this.config.sealedSession) {
+      headers[SEALED_SESSION_HEADER] = this.config.sealedSession;
+    }
+
+    const startedAt = this.getNowMs();
+    try {
+      const res = await fetch(`/api/health?region=${encodeURIComponent(region)}`, {
+        method: 'GET',
+        credentials: 'include',
+        headers,
+        signal,
+      });
+
+      const latencyMs = Math.max(1, Math.round(this.getNowMs() - startedAt));
+      const checkedAt = Date.now();
+
+      if (!res.ok) {
+        let message = `Health check endpoint returned HTTP ${res.status}.`;
+        try {
+          const errJson = (await res.json()) as { message?: string };
+          if (errJson?.message) message = errJson.message;
+        } catch {
+          // Ignore non-JSON error bodies
+        }
+        const endpoint =
+          this.config.mode === 'live' ? '/api/v2/caller-identity' : '/api/v2/public-ip-list';
+        this.emitApiLatency('GET', endpoint, latencyMs, res.status, false);
+        return {
+          ok: false,
+          status: res.status === 429 ? 'degraded' : 'unreachable',
+          region,
+          host: fallbackHost,
+          endpoint,
+          authenticated: this.config.mode === 'live',
+          httpStatus: res.status,
+          latencyMs,
+          checkedAt,
+          message,
+        };
+      }
+
+      const payload = (await res.json()) as ApiHealthResult;
+      this.emitApiLatency('GET', payload.endpoint, payload.latencyMs || latencyMs, payload.httpStatus, payload.ok);
+      return payload;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      const latencyMs = Math.max(1, Math.round(this.getNowMs() - startedAt));
+      const endpoint =
+        this.config.mode === 'live' ? '/api/v2/caller-identity' : '/api/v2/public-ip-list';
+      this.emitApiLatency('GET', endpoint, latencyMs, null, false);
+      return {
+        ok: false,
+        status: 'unreachable',
+        region,
+        host: fallbackHost,
+        endpoint,
+        authenticated: this.config.mode === 'live',
+        httpStatus: null,
+        latencyMs,
+        checkedAt: Date.now(),
+        message:
+          typeof navigator !== 'undefined' && navigator.onLine === false
+            ? 'Browser is offline. Connectivity will resume automatically when your network returns.'
+            : 'Unable to reach the LaunchDarkly health check service.',
+      };
+    }
   }
 
   private stripApiV2Prefix(href: string): string | null {

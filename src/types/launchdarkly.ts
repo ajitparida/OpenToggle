@@ -35,6 +35,31 @@ export interface RateLimitInfo {
   resetAt?: number;
 }
 
+export type ApiHealthStatus = 'checking' | 'operational' | 'degraded' | 'unauthorized' | 'unreachable';
+
+export interface ApiHealthResult {
+  ok: boolean;
+  status: Exclude<ApiHealthStatus, 'checking'>;
+  region: LDRegion;
+  host: string;
+  endpoint: string;
+  authenticated: boolean;
+  httpStatus: number | null;
+  latencyMs: number;
+  checkedAt: number;
+  message: string;
+}
+
+export interface ApiLatencySample {
+  id: string;
+  method: string;
+  endpoint: string;
+  durationMs: number;
+  status: number | null;
+  ok: boolean;
+  timestamp: number;
+}
+
 export interface Environment {
   _id: string;
   key: string;

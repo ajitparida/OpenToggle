@@ -664,7 +664,7 @@ export function clampLaunchDarklyQueryParams(
   }
 }
 
-function getClientIp(req: IncomingMessage): string {
+export function getClientIp(req: IncomingMessage): string {
   // Prefer authoritative platform edge headers over spoofable leftmost X-Forwarded-For
   const vercelXff = getHeader(req, 'x-vercel-forwarded-for');
   if (vercelXff) {
