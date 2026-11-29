@@ -18,6 +18,17 @@ export function ReviewSaveModal() {
     }
   }, [pendingReview]);
 
+  useEffect(() => {
+    if (!pendingReview) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) {
+        closeReviewModal();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [pendingReview, saving, closeReviewModal]);
+
   if (!pendingReview) return null;
 
   const isCritical = Boolean(pendingReview.environment?.critical);
@@ -51,7 +62,9 @@ export function ReviewSaveModal() {
       role="dialog"
       aria-modal="true"
       aria-labelledby="review-save-title"
-      onClick={closeReviewModal}
+      onClick={() => {
+        if (!saving) closeReviewModal();
+      }}
     >
       <div
         className="w-full sm:max-w-xl bg-white dark:bg-[#111827] border-t sm:border border-slate-200 dark:border-slate-700 rounded-t-3xl sm:rounded-xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col animate-sheet-up pb-safe sm:pb-0"
@@ -76,8 +89,9 @@ export function ReviewSaveModal() {
           </div>
           <button
             type="button"
+            disabled={saving}
             onClick={closeReviewModal}
-            className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
             aria-label="Close review dialog"
           >
             <X className="w-4 h-4" />

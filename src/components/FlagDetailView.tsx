@@ -118,6 +118,7 @@ export function FlagDetailView() {
   const [patchingInspector, setPatchingInspector] = useState(false);
 
   const moreMenuRef = useRef<HTMLDivElement>(null);
+  const loadSeqRef = useRef(0);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -131,17 +132,28 @@ export function FlagDetailView() {
 
   const loadFlag = useCallback(async () => {
     if (!activeProjectKey || !selectedFlagKey) return;
+    const reqSeq = ++loadSeqRef.current;
     const detailCacheKey = buildFlagDetailCacheKey(mode, region, activeProjectKey, selectedFlagKey);
-    const listCacheKey = buildFlagsCacheKey(
+    const pinnedListCacheKey = buildFlagsCacheKey(
       mode,
       region,
       activeProjectKey,
       pinnedEnvKeys.length > 0 ? pinnedEnvKeys : [activeEnvKey].filter(Boolean),
       false
     );
+    const singleEnv = pinnedEnvKeys[0] || activeEnvKey || '';
+    const singleEnvCacheKey = buildFlagsCacheKey(
+      mode,
+      region,
+      activeProjectKey,
+      singleEnv ? [singleEnv] : [],
+      false
+    );
 
     const cachedDetail = queryCache.get<FeatureFlag>(detailCacheKey, 20_000);
-    const cachedList = queryCache.get<FeatureFlag[]>(listCacheKey, 60_000);
+    const cachedList =
+      queryCache.get<FeatureFlag[]>(pinnedListCacheKey, 60_000) ||
+      queryCache.get<FeatureFlag[]>(singleEnvCacheKey, 60_000);
 
     if (cachedDetail) {
       setFlag(cachedDetail.data);
@@ -164,22 +176,26 @@ export function FlagDetailView() {
         ),
         cachedList
           ? Promise.resolve(cachedList.data)
-          : queryCache.fetchDeduped(listCacheKey, () =>
-              client.listFlags(activeProjectKey, pinnedEnvKeys[0] || activeEnvKey || undefined, {
+          : queryCache.fetchDeduped(singleEnvCacheKey, () =>
+              client.listFlags(activeProjectKey, singleEnv || undefined, {
                 archived: false,
                 summary: true,
               })
             ),
       ]);
+      if (reqSeq !== loadSeqRef.current) return;
       setFlag(detail);
       setAllFlags(list);
       setDescInput(detail.description || '');
     } catch (err) {
+      if (reqSeq !== loadSeqRef.current) return;
       if (!cachedDetail) {
         setError(err instanceof Error ? err.message : 'Unable to load feature flag.');
       }
     } finally {
-      setLoading(false);
+      if (reqSeq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [client, mode, region, activeProjectKey, selectedFlagKey, pinnedEnvKeys, activeEnvKey]);
 

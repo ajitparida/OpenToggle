@@ -27,14 +27,24 @@ async function createServer() {
   const app = express();
 
   app.disable('x-powered-by');
+  app.use((_req: Request, res: Response, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
   app.use(express.json({ limit: '2mb', type: ['application/json', 'application/*+json'] }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true });
   });
 
   // Secure LaunchDarkly REST API v2 proxy (Express 4 compatible)
   app.use('/api/ld', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
     try {
       const method = req.method.toUpperCase();
       if (!ALLOWED_METHODS.has(method)) {
@@ -43,7 +53,7 @@ async function createServer() {
       }
 
       const apiKeyHeader = req.header('x-ld-api-key')?.trim();
-      if (!apiKeyHeader || apiKeyHeader.length > 512) {
+      if (!apiKeyHeader || apiKeyHeader.length > 512 || /[\r\n\x00-\x1f\x7f]/.test(apiKeyHeader)) {
         res.status(401).json({
           code: 'unauthorized',
           message: 'Missing or invalid LaunchDarkly API Access Token.',
@@ -65,14 +75,23 @@ async function createServer() {
       const [pathnamePart, searchPart] = req.url.split('?');
       const normalizedPath = pathnamePart.startsWith('/') ? pathnamePart : `/${pathnamePart}`;
 
-      // Block path traversal, protocol injection, or malformed characters
-      if (
-        normalizedPath.includes('..') ||
-        normalizedPath.includes('//') ||
-        normalizedPath.includes('@') ||
-        normalizedPath.includes('\\') ||
-        /[\r\n]/.test(normalizedPath)
-      ) {
+      let decodedPath: string;
+      try {
+        decodedPath = decodeURIComponent(normalizedPath);
+      } catch {
+        res.status(400).json({ code: 'invalid_path', message: 'Malformed URL encoding in API path.' });
+        return;
+      }
+
+      // Block raw or percent-encoded path traversal, protocol injection, or control characters
+      const hasUnsafeSegment = (p: string) =>
+        p.includes('..') ||
+        p.includes('//') ||
+        p.includes('@') ||
+        p.includes('\\') ||
+        /[\x00-\x1f\x7f]/.test(p);
+
+      if (hasUnsafeSegment(normalizedPath) || hasUnsafeSegment(decodedPath)) {
         res.status(400).json({ code: 'invalid_path', message: 'Invalid LaunchDarkly API path.' });
         return;
       }
@@ -82,9 +101,13 @@ async function createServer() {
         targetUrl.search = `?${searchPart}`;
       }
 
-      // Strict SSRF check: verify parsed origin matches exact allowlisted LaunchDarkly host
-      if (targetUrl.origin !== baseOrigin || targetUrl.protocol !== 'https:') {
-        res.status(400).json({ code: 'invalid_target', message: 'Target host is not permitted.' });
+      // Strict host & /api/v2/ path confinement check
+      if (
+        targetUrl.origin !== baseOrigin ||
+        targetUrl.protocol !== 'https:' ||
+        !targetUrl.pathname.startsWith('/api/v2/')
+      ) {
+        res.status(400).json({ code: 'invalid_target', message: 'Target host or path is not permitted.' });
         return;
       }
 
@@ -111,6 +134,7 @@ async function createServer() {
       const fetchInit: RequestInit = {
         method,
         headers,
+        redirect: 'manual',
         signal: AbortSignal.timeout(30_000),
       };
 
@@ -120,6 +144,15 @@ async function createServer() {
       }
 
       const upstreamRes = await fetch(targetUrl.toString(), fetchInit);
+
+      // Never follow unexpected upstream redirects from the proxy
+      if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+        res.status(502).json({
+          code: 'unexpected_redirect',
+          message: 'Upstream LaunchDarkly API returned an unexpected redirect.',
+        });
+        return;
+      }
 
       // Forward useful rate-limit headers without leaking credentials
       const rateLimitHeaders = [

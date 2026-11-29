@@ -108,6 +108,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
   const headerPinMenuRef = useRef<HTMLDivElement>(null);
   const tablePinMenuRef = useRef<HTMLDivElement>(null);
   const tablePinTriggerRef = useRef<HTMLButtonElement>(null);
+  const mobilePinSheetRef = useRef<HTMLDivElement>(null);
   const envSearchInputRef = useRef<HTMLInputElement>(null);
   const loadMoreSentinelRef = useRef<HTMLDivElement>(null);
 
@@ -139,7 +140,8 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
       const insideHeaderPin = headerPinMenuRef.current?.contains(target) ?? false;
       const insideTablePin = tablePinMenuRef.current?.contains(target) ?? false;
       const insideTableTrigger = tablePinTriggerRef.current?.contains(target) ?? false;
-      if (!insideHeaderPin && !insideTablePin && !insideTableTrigger) {
+      const insideMobileSheet = mobilePinSheetRef.current?.contains(target) ?? false;
+      if (!insideHeaderPin && !insideTablePin && !insideTableTrigger && !insideMobileSheet) {
         setEnvPickerAnchor(null);
       }
     };
@@ -1244,6 +1246,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
           onClick={() => setEnvPickerAnchor(null)}
         >
           <div
+            ref={mobilePinSheetRef}
             className="w-full bg-white dark:bg-[#161B22] rounded-t-3xl border-t border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col max-h-[82vh] animate-sheet-up pb-safe"
             onClick={(e) => e.stopPropagation()}
           >

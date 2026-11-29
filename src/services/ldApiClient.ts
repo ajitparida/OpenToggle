@@ -149,17 +149,28 @@ export class LaunchDarklyClient {
     }
   }
 
-  private stripApiV2Prefix(href: string): string {
+  private stripApiV2Prefix(href: string): string | null {
+    const trimmed = href.trim();
+    if (!trimmed) return null;
     try {
-      if (href.startsWith('http://') || href.startsWith('https://')) {
-        const u = new URL(href);
-        const pathAndSearch = `${u.pathname}${u.search}`;
-        return pathAndSearch.replace(/^\/api\/v2/, '') || '/';
+      if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+        const u = new URL(trimmed);
+        if (
+          u.protocol !== 'https:' ||
+          (u.hostname !== 'app.launchdarkly.com' && u.hostname !== 'app.eu.launchdarkly.com')
+        ) {
+          return null;
+        }
+        if (!u.pathname.startsWith('/api/v2/')) return null;
+        const stripped = `${u.pathname.replace(/^\/api\/v2/, '')}${u.search}`;
+        return stripped.startsWith('/') ? stripped : null;
       }
     } catch {
-      // fall through
+      return null;
     }
-    return href.replace(/^\/api\/v2/, '') || '/';
+    if (!trimmed.startsWith('/api/v2/') && !trimmed.startsWith('/')) return null;
+    const stripped = trimmed.replace(/^\/api\/v2/, '');
+    return stripped.startsWith('/') && !stripped.startsWith('//') ? stripped : null;
   }
 
   // ---- Projects & Environments ----

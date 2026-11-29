@@ -56,6 +56,11 @@ async function readRequestBody(req: VercelIncomingMessage): Promise<string | und
 }
 
 export default async function handler(req: VercelIncomingMessage, res: ServerResponse) {
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+
   try {
     const method = (req.method || 'GET').toUpperCase();
     if (!ALLOWED_METHODS.has(method)) {
@@ -67,7 +72,7 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
     }
 
     const apiKeyHeader = getHeader(req, 'x-ld-api-key')?.trim();
-    if (!apiKeyHeader || apiKeyHeader.length > 512) {
+    if (!apiKeyHeader || apiKeyHeader.length > 512 || /[\r\n\x00-\x1f\x7f]/.test(apiKeyHeader)) {
       sendJson(res, 401, {
         code: 'unauthorized',
         message: 'Missing or invalid LaunchDarkly API Access Token.',
@@ -95,13 +100,25 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
 
     const normalizedPath = rawLdPath.startsWith('/') ? rawLdPath : `/${rawLdPath}`;
 
-    if (
-      normalizedPath.includes('..') ||
-      normalizedPath.includes('//') ||
-      normalizedPath.includes('@') ||
-      normalizedPath.includes('\\') ||
-      /[\r\n]/.test(normalizedPath)
-    ) {
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(normalizedPath);
+    } catch {
+      sendJson(res, 400, {
+        code: 'invalid_path',
+        message: 'Malformed URL encoding in API path.',
+      });
+      return;
+    }
+
+    const hasUnsafeSegment = (p: string) =>
+      p.includes('..') ||
+      p.includes('//') ||
+      p.includes('@') ||
+      p.includes('\\') ||
+      /[\x00-\x1f\x7f]/.test(p);
+
+    if (hasUnsafeSegment(normalizedPath) || hasUnsafeSegment(decodedPath)) {
       sendJson(res, 400, {
         code: 'invalid_path',
         message: 'Invalid LaunchDarkly API path.',
@@ -115,10 +132,14 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
       targetUrl.search = `?${searchString}`;
     }
 
-    if (targetUrl.origin !== baseOrigin || targetUrl.protocol !== 'https:') {
+    if (
+      targetUrl.origin !== baseOrigin ||
+      targetUrl.protocol !== 'https:' ||
+      !targetUrl.pathname.startsWith('/api/v2/')
+    ) {
       sendJson(res, 400, {
         code: 'invalid_target',
-        message: 'Target host is not permitted.',
+        message: 'Target host or path is not permitted.',
       });
       return;
     }
@@ -148,6 +169,7 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
     const fetchInit: RequestInit = {
       method,
       headers,
+      redirect: 'manual',
       signal: AbortSignal.timeout(30_000),
     };
 
@@ -160,6 +182,14 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
     }
 
     const upstreamRes = await fetch(targetUrl.toString(), fetchInit);
+
+    if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+      sendJson(res, 502, {
+        code: 'unexpected_redirect',
+        message: 'Upstream LaunchDarkly API returned an unexpected redirect.',
+      });
+      return;
+    }
 
     const rateLimitHeaders = [
       'x-ratelimit-route-remaining',

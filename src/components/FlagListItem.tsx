@@ -370,7 +370,11 @@ export const MemoizedMobileFlagCard = React.memo(function MobileFlagCard({
   const maintainer = resolveMaintainer(flag);
 
   return (
-    <article className="cv-card rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden">
+    <article
+      className={`cv-card relative rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#111827] ${
+        isMenuOpen ? 'z-20' : ''
+      }`}
+    >
       {/* Card Header: Flag Name + Variation Diamonds + Quiet Metadata + Overflow Trigger */}
       <div className="px-4 pt-3.5 pb-3 flex items-start justify-between gap-2">
         <button
@@ -474,7 +478,7 @@ export const MemoizedMobileFlagCard = React.memo(function MobileFlagCard({
       </div>
 
       {/* Direct Per-Pinned-Environment Touch Rows */}
-      <div className="border-t border-slate-100 dark:border-slate-800/90 divide-y divide-slate-100 dark:divide-slate-800/80 bg-[#F9FAFB]/70 dark:bg-[#0D1117]/40">
+      <div className="rounded-b-2xl overflow-hidden border-t border-slate-100 dark:border-slate-800/90 divide-y divide-slate-100 dark:divide-slate-800/80 bg-[#F9FAFB]/70 dark:bg-[#0D1117]/40">
         {pinnedEnvironments.map((env) => {
           const isColumnLoading = Boolean(loadingEnvKeys[env.key]);
           const { cfg, isOn, rulesCount, rollout, servingVarIdx } = resolveEnvSummary(flag, env.key);
