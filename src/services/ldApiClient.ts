@@ -22,7 +22,27 @@ import { sandboxEngine } from './sandboxEngine';
 
 const CLIENT_CSRF_HEADER = 'X-Requested-With';
 const CLIENT_CSRF_VALUE = 'ld-console';
+const CLIENT_CONTEXT_HEADER = 'X-LD-Context';
 const SEALED_SESSION_HEADER = 'X-LD-Session';
+
+function isRunningInIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+function buildBaseClientHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+  };
+  if (isRunningInIframe()) {
+    headers[CLIENT_CONTEXT_HEADER] = 'embedded';
+  }
+  return headers;
+}
 
 export interface LDClientConfig {
   mode: WorkspaceMode;
@@ -30,6 +50,7 @@ export interface LDClientConfig {
   sealedSession?: string;
   onRateLimit?: (info: RateLimitInfo) => void;
   onSessionExpired?: () => void;
+  onSessionRefreshed?: (update: { expiresAt?: number; sealedSession?: string }) => void;
 }
 
 export class LaunchDarklyApiError extends Error {
@@ -65,7 +86,7 @@ export class LaunchDarklyClient {
     }
   ): Promise<T> {
     const headers: Record<string, string> = {
-      [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+      ...buildBaseClientHeaders(),
       'X-LD-Region': this.config.region,
     };
 
@@ -89,6 +110,19 @@ export class LaunchDarklyClient {
       headers,
       body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
     });
+
+    const refreshedSealed = res.headers.get('x-ld-session-refresh') || undefined;
+    const refreshedExpiresAtRaw = res.headers.get('x-ld-session-expires-at');
+    const refreshedExpiresAt = refreshedExpiresAtRaw ? Number(refreshedExpiresAtRaw) : undefined;
+    if (
+      this.config.onSessionRefreshed &&
+      (refreshedSealed || (refreshedExpiresAt !== undefined && Number.isFinite(refreshedExpiresAt)))
+    ) {
+      this.config.onSessionRefreshed({
+        expiresAt: refreshedExpiresAt && Number.isFinite(refreshedExpiresAt) ? refreshedExpiresAt : undefined,
+        sealedSession: refreshedSealed,
+      });
+    }
 
     const routeRem = res.headers.get('x-ratelimit-route-remaining');
     const globalRem = res.headers.get('x-ratelimit-global-remaining');
@@ -118,6 +152,7 @@ export class LaunchDarklyClient {
         message?: string;
         code?: string;
       };
+      // ONLY 401 indicates an invalid/expired token; 403 (insufficient permissions) and 429 (rate limit) keep the session active
       if (res.status === 401 && this.config.onSessionExpired) {
         this.config.onSessionExpired();
       }
@@ -140,9 +175,7 @@ export class LaunchDarklyClient {
     const res = await fetch('/api/session', {
       method: 'GET',
       credentials: 'include',
-      headers: {
-        [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
-      },
+      headers: buildBaseClientHeaders(),
     });
     if (!res.ok) {
       return { connected: false, persistentSecretConfigured: false };
@@ -160,7 +193,7 @@ export class LaunchDarklyClient {
       credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+        ...buildBaseClientHeaders(),
       },
       body: JSON.stringify({ apiKey, region, rememberDays }),
     });
@@ -191,7 +224,7 @@ export class LaunchDarklyClient {
   async extendSession(rememberDays: ExtendDurationDays): Promise<SessionInfo> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+      ...buildBaseClientHeaders(),
     };
     if (this.config.sealedSession) {
       headers[SEALED_SESSION_HEADER] = this.config.sealedSession;
@@ -234,9 +267,7 @@ export class LaunchDarklyClient {
     await fetch('/api/session', {
       method: 'DELETE',
       credentials: 'include',
-      headers: {
-        [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
-      },
+      headers: buildBaseClientHeaders(),
     });
   }
 
@@ -584,8 +615,38 @@ export class LaunchDarklyClient {
     );
   }
 
+  private clampPathLimit(path: string, maxLimit: number): string {
+    try {
+      const url = new URL(path, 'https://placeholder.local');
+      const raw = url.searchParams.get('limit');
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          url.searchParams.set('limit', String(maxLimit));
+        } else if (parsed > maxLimit) {
+          url.searchParams.set('limit', String(maxLimit));
+        } else {
+          url.searchParams.set('limit', String(Math.trunc(parsed)));
+        }
+      }
+      return `${url.pathname}${url.search}`;
+    } catch {
+      return path;
+    }
+  }
+
   // ---- Segments ----
-  async listSegments(projectKey: string, environmentKey: string): Promise<Segment[]> {
+  async listSegments(
+    projectKey: string,
+    environmentKey: string,
+    options?: { limit?: number }
+  ): Promise<Segment[]> {
+    const SEGMENTS_MAX_LIMIT = 50;
+    const rawLimit = options?.limit ?? SEGMENTS_MAX_LIMIT;
+    const safeLimit = Number.isFinite(rawLimit)
+      ? Math.min(SEGMENTS_MAX_LIMIT, Math.max(1, Math.trunc(rawLimit)))
+      : SEGMENTS_MAX_LIMIT;
+
     if (this.config.mode === 'sandbox') {
       return sandboxEngine.getSegments(projectKey, environmentKey);
     }
@@ -596,7 +657,7 @@ export class LaunchDarklyClient {
     const collected: Segment[] = [];
     const seen = new Set<string>();
     // LaunchDarkly REST API v2 enforces limit <= 50 on GET /segments/{projectKey}/{environmentKey}
-    let nextPath: string | null = `/segments/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}?limit=50`;
+    let nextPath: string | null = `/segments/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}?limit=${safeLimit}`;
     let pages = 0;
 
     while (nextPath && pages < 20) {
@@ -613,7 +674,8 @@ export class LaunchDarklyClient {
           rules: s.rules || [],
         });
       }
-      nextPath = res._links?.next?.href ? this.stripApiV2Prefix(res._links.next.href) : null;
+      const nextRaw = res._links?.next?.href ? this.stripApiV2Prefix(res._links.next.href) : null;
+      nextPath = nextRaw ? this.clampPathLimit(nextRaw, SEGMENTS_MAX_LIMIT) : null;
     }
 
     return collected;

@@ -21,10 +21,10 @@ import { formatExactTimestamp, maskSecret, normalizeHexColor } from '../utils/fo
 type SdkLang = 'react' | 'node' | 'js';
 
 const DURATION_OPTIONS: { days: SessionDurationDays; label: string; hint: string }[] = [
-  { days: 0, label: 'Session only', hint: 'Clears on close' },
-  { days: 1, label: '1 day', hint: '24 hours' },
+  { days: 0, label: 'Session only', hint: '12h server cap' },
+  { days: 1, label: '1 day', hint: 'Default · 24h' },
   { days: 7, label: '7 days', hint: '1 week' },
-  { days: 30, label: '30 days', hint: '1 month' },
+  { days: 30, label: '30 days', hint: 'Max lifetime' },
 ];
 
 export function ConnectionModal() {
@@ -32,6 +32,7 @@ export function ConnectionModal() {
     mode,
     region,
     sessionExpiresAt,
+    sessionMaxExpiresAt,
     sessionRememberDays,
     persistentSecretConfigured,
     callerIdentity,
@@ -251,11 +252,18 @@ client.on('ready', () => {
                     <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                       <Clock className="w-3 h-3 shrink-0" />
                       <span>
-                        {sessionRememberDays > 0 && sessionExpiresAt
-                          ? `Encrypted cookie active · Expires ${formatExactTimestamp(sessionExpiresAt)}`
-                          : 'Encrypted cookie active for this browser session only'}
+                        {sessionExpiresAt
+                          ? sessionRememberDays > 0
+                            ? `Encrypted cookie active · Expires ${formatExactTimestamp(sessionExpiresAt)}`
+                            : `Browser session cookie · Server cap ${formatExactTimestamp(sessionExpiresAt)}`
+                          : 'Encrypted cookie active for this browser session'}
                       </span>
                     </p>
+                    {sessionMaxExpiresAt && (
+                      <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                        7-day idle timeout · Hard re-auth cap {formatExactTimestamp(sessionMaxExpiresAt)}
+                      </p>
+                    )}
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="text-[11px] text-slate-500 dark:text-slate-400">Extend:</span>
                       {([1, 7, 30] as ExtendDurationDays[]).map((d) => (
@@ -427,10 +435,11 @@ client.on('ready', () => {
               <div className="flex items-start gap-2 text-[11px] text-slate-500 dark:text-slate-400 pt-1">
                 <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
                 <span>
-                  Your token is encrypted on the server (AES-256-GCM) inside an{' '}
-                  <code className="font-mono">HttpOnly</code> cookie scoped to{' '}
-                  <code className="font-mono">/api</code> — never stored in{' '}
-                  <code className="font-mono">localStorage</code> or readable by browser scripts.
+                  Encrypted server-side with AES-256-GCM (HKDF-SHA256) inside a{' '}
+                  <code className="font-mono">__Secure-</code>{' '}
+                  <code className="font-mono">HttpOnly</code> cookie with a 7-day idle timeout and
+                  30-day hard cap — never stored in <code className="font-mono">localStorage</code>{' '}
+                  or readable by scripts.
                 </span>
               </div>
 

@@ -6,13 +6,25 @@ import { fileURLToPath } from 'node:url';
 import {
   ALLOWED_LD_ORIGINS,
   buildClearSessionCookieHeaders,
+  buildRefreshedPayload,
+  buildSetSessionCookieHeader,
+  clampLaunchDarklyQueryParams,
+  computeEffectiveExpiry,
   handleSessionRequest,
+  isAllowedLaunchDarklyPath,
+  isEmbeddedPreviewRequest,
   isHttpsRequest,
+  isUnsafeProxyPath,
   isValidApiKeyFormat,
   readSessionFromRequest,
+  sanitizeErrorMessage,
+  sealSession,
+  SESSION_EXPIRES_AT_HEADER,
+  SESSION_REFRESH_HEADER,
+  shouldRefreshSessionCookie,
   verifySameOriginRequest,
   type LDRegion,
-} from './api/_lib/sessionCrypto';
+} from './api/_lib/sessionCrypto.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -49,11 +61,14 @@ async function createServer() {
     await handleSessionRequest(req, res);
   });
 
-  // Secure LaunchDarkly REST API v2 proxy (Express 4 compatible)
+  // Hardened LaunchDarkly REST API v2 proxy (Express 4 compatible)
   app.use('/api/ld', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, private');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const isHttps = isHttpsRequest(req);
+    const isEmbedded = isEmbeddedPreviewRequest(req);
 
     try {
       const method = req.method.toUpperCase();
@@ -71,9 +86,13 @@ async function createServer() {
       }
 
       // Prefer decrypted HttpOnly session cookie (or sealed header fallback in strict iframes)
-      const { session, hadCookie } = readSessionFromRequest(req);
+      const readResult = readSessionFromRequest(req);
+      const { session, hadCookie } = readResult;
       let apiKey = session?.apiKey || '';
-      let regionParam: string = session?.region || (req.header('x-ld-region') || 'us').toLowerCase();
+      // Strictly pin upstream host region to the sealed session whenever a session is active
+      const regionParam: string = session
+        ? session.region
+        : (req.header('x-ld-region') || 'us').toLowerCase();
 
       if (!apiKey) {
         const headerKey = req.header('x-ld-api-key')?.trim();
@@ -84,7 +103,7 @@ async function createServer() {
 
       if (!apiKey) {
         if (hadCookie) {
-          res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttpsRequest(req)));
+          res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
         }
         res.status(401).json({
           code: 'unauthorized',
@@ -106,6 +125,14 @@ async function createServer() {
 
       // Extract relative LaunchDarkly API path safely from req.url (already stripped of /api/ld)
       const [pathnamePart, searchPart] = req.url.split('?');
+      if (/^https?:\/\//i.test(pathnamePart.trim())) {
+        res.status(400).json({
+          code: 'invalid_path',
+          message: 'Full URLs are not permitted in proxy requests.',
+        });
+        return;
+      }
+
       const normalizedPath = pathnamePart.startsWith('/') ? pathnamePart : `/${pathnamePart}`;
 
       let decodedPath: string;
@@ -116,22 +143,27 @@ async function createServer() {
         return;
       }
 
-      // Block raw or percent-encoded path traversal, protocol injection, or control characters
-      const hasUnsafeSegment = (p: string) =>
-        p.includes('..') ||
-        p.includes('//') ||
-        p.includes('@') ||
-        p.includes('\\') ||
-        /[\x00-\x1f\x7f]/.test(p);
-
-      if (hasUnsafeSegment(normalizedPath) || hasUnsafeSegment(decodedPath)) {
+      if (isUnsafeProxyPath(normalizedPath) || isUnsafeProxyPath(decodedPath)) {
         res.status(400).json({ code: 'invalid_path', message: 'Invalid LaunchDarkly API path.' });
+        return;
+      }
+
+      if (!isAllowedLaunchDarklyPath(method, decodedPath)) {
+        res.status(403).json({
+          code: 'path_not_allowed',
+          message: 'This LaunchDarkly API endpoint is not permitted by the proxy allowlist.',
+        });
         return;
       }
 
       const targetUrl = new URL(`/api/v2${normalizedPath}`, baseOrigin);
       if (searchPart) {
-        targetUrl.search = `?${searchPart}`;
+        const searchParams = new URLSearchParams(searchPart);
+        clampLaunchDarklyQueryParams(method, decodedPath, searchParams);
+        const clampedSearch = searchParams.toString();
+        if (clampedSearch) {
+          targetUrl.search = `?${clampedSearch}`;
+        }
       }
 
       // Strict host & /api/v2/ path confinement check
@@ -187,6 +219,24 @@ async function createServer() {
         return;
       }
 
+      // Handle 401, 403, and 429 distinctly: ONLY 401 clears the session cookie
+      if (upstreamRes.status === 401) {
+        if (hadCookie || session) {
+          res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
+        }
+      } else if (session && shouldRefreshSessionCookie(readResult)) {
+        const refreshedPayload = buildRefreshedPayload(session);
+        const refreshedSealed = sealSession(refreshedPayload);
+        res.setHeader(
+          'Set-Cookie',
+          buildSetSessionCookieHeader(refreshedSealed, refreshedPayload, isHttps, isEmbedded)
+        );
+        res.setHeader(SESSION_EXPIRES_AT_HEADER, String(computeEffectiveExpiry(refreshedPayload)));
+        if (isEmbedded) {
+          res.setHeader(SESSION_REFRESH_HEADER, refreshedSealed);
+        }
+      }
+
       // Forward useful rate-limit headers without leaking credentials
       const rateLimitHeaders = [
         'x-ratelimit-route-remaining',
@@ -215,7 +265,8 @@ async function createServer() {
       );
       res.send(rawBody);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unexpected proxy error.';
+      const message =
+        err instanceof Error ? sanitizeErrorMessage(err.message) : 'Unexpected proxy error.';
       res.status(502).json({
         code: 'upstream_error',
         message: `Unable to reach LaunchDarkly API: ${message}`,
@@ -249,6 +300,6 @@ async function createServer() {
 }
 
 createServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  console.error('Failed to start server:', err instanceof Error ? sanitizeErrorMessage(err.message) : 'startup_error');
   process.exit(1);
 });

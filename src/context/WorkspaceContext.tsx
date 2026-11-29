@@ -36,6 +36,8 @@ interface WorkspaceContextValue {
   region: LDRegion;
   sessionRestoring: boolean;
   sessionExpiresAt: number | null;
+  sessionMaxExpiresAt: number | null;
+  sessionIdleExpiresAt: number | null;
   sessionRememberDays: SessionDurationDays;
   persistentSecretConfigured: boolean;
   callerIdentity: CallerIdentity | null;
@@ -101,6 +103,27 @@ interface WorkspaceContextValue {
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
+const DEFAULT_REMEMBER_DAYS: SessionDurationDays = 1;
+const SESSION_SYNC_CHANNEL = 'ld_console_session_sync';
+
+type SessionSyncMessage =
+  | {
+      type: 'DISCONNECTED';
+      senderId: string;
+      reason: 'logout' | 'expired';
+    }
+  | {
+      type: 'SESSION_UPDATED';
+      senderId: string;
+      region: LDRegion;
+      rememberDays: SessionDurationDays;
+      expiresAt: number | null;
+      maxExpiresAt: number | null;
+      idleExpiresAt: number | null;
+      callerIdentity: CallerIdentity | null;
+      sealedSession?: string;
+    };
+
 function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   const { pushToast, dismissToast } = useToastActions();
 
@@ -109,7 +132,9 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   const [sessionRestoring, setSessionRestoring] = useState<boolean>(true);
   const [sessionVersion, setSessionVersion] = useState<number>(0);
   const [sessionExpiresAt, setSessionExpiresAt] = useState<number | null>(null);
-  const [sessionRememberDays, setSessionRememberDays] = useState<SessionDurationDays>(30);
+  const [sessionMaxExpiresAt, setSessionMaxExpiresAt] = useState<number | null>(null);
+  const [sessionIdleExpiresAt, setSessionIdleExpiresAt] = useState<number | null>(null);
+  const [sessionRememberDays, setSessionRememberDays] = useState<SessionDurationDays>(DEFAULT_REMEMBER_DAYS);
   const [persistentSecretConfigured, setPersistentSecretConfigured] = useState<boolean>(true);
   const [callerIdentity, setCallerIdentity] = useState<CallerIdentity | null>(SANDBOX_IDENTITY);
   const [rateLimit, setRateLimit] = useState<RateLimitInfo | null>(null);
@@ -132,12 +157,36 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   const [dataVersion, setDataVersion] = useState<number>(0);
 
   const sessionExpiredNotifiedRef = useRef(false);
+  const tabIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `tab-${Math.random().toString(36).slice(2)}`
+  );
+  const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
   // Holds only the opaque server-encrypted AES-256-GCM blob in memory as iframe fallback (never raw API key, never persisted in storage)
   const sealedSessionRef = useRef<string | undefined>(undefined);
 
-  const handleSessionExpired = useCallback(() => {
-    if (sessionExpiredNotifiedRef.current) return;
-    sessionExpiredNotifiedRef.current = true;
+  const postSessionSync = useCallback((msg: SessionSyncMessage) => {
+    try {
+      broadcastChannelRef.current?.postMessage(msg);
+    } catch {
+      // Ignore BroadcastChannel failures in restricted environments
+    }
+  }, []);
+
+  const handleSessionRefreshed = useCallback(
+    (update: { expiresAt?: number; sealedSession?: string }) => {
+      if (update.sealedSession) {
+        sealedSessionRef.current = update.sealedSession;
+      }
+      if (update.expiresAt) {
+        setSessionExpiresAt(update.expiresAt);
+      }
+    },
+    []
+  );
+
+  const resetToSandboxLocal = useCallback(() => {
     sealedSessionRef.current = undefined;
     queryCache.clear();
     clientRef.current.updateConfig({
@@ -148,11 +197,25 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     });
     setMode('sandbox');
     setSessionExpiresAt(null);
+    setSessionMaxExpiresAt(null);
+    setSessionIdleExpiresAt(null);
     setRateLimit(null);
     setCallerIdentity(SANDBOX_IDENTITY);
     setSelectedFlagKey(null);
     setActiveProjectKeyState('');
     setActiveEnvKeyState('');
+    setSessionVersion((v) => v + 1);
+  }, []);
+
+  const handleSessionExpired = useCallback(() => {
+    if (sessionExpiredNotifiedRef.current) return;
+    sessionExpiredNotifiedRef.current = true;
+    resetToSandboxLocal();
+    postSessionSync({
+      type: 'DISCONNECTED',
+      senderId: tabIdRef.current,
+      reason: 'expired',
+    });
     setConnectionModalTab('api');
     setConnectionModalOpen(true);
     pushToast({
@@ -160,7 +223,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       title: 'LaunchDarkly session expired',
       description: 'Please reconnect your LaunchDarkly Access Token to continue in live mode.',
     });
-  }, [pushToast]);
+  }, [resetToSandboxLocal, postSessionSync, pushToast]);
 
   const clientRef = useRef<LaunchDarklyClient>(
     new LaunchDarklyClient({
@@ -168,6 +231,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       region: 'us',
       onRateLimit: (info) => setRateLimit(info),
       onSessionExpired: handleSessionExpired,
+      onSessionRefreshed: handleSessionRefreshed,
     })
   );
 
@@ -177,7 +241,67 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     sealedSession: sealedSessionRef.current,
     onRateLimit: (info) => setRateLimit(info),
     onSessionExpired: mode === 'live' ? handleSessionExpired : undefined,
+    onSessionRefreshed: mode === 'live' ? handleSessionRefreshed : undefined,
   });
+
+  // Sync disconnect, expiration, connection, and extensions immediately across all open browser tabs
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return undefined;
+    let channel: BroadcastChannel;
+    try {
+      channel = new BroadcastChannel(SESSION_SYNC_CHANNEL);
+    } catch {
+      return undefined;
+    }
+    broadcastChannelRef.current = channel;
+
+    channel.onmessage = (event: MessageEvent<SessionSyncMessage>) => {
+      const data = event.data;
+      if (!data || data.senderId === tabIdRef.current) return;
+
+      if (data.type === 'DISCONNECTED') {
+        sessionExpiredNotifiedRef.current = data.reason === 'expired';
+        resetToSandboxLocal();
+        pushToast({
+          type: 'info',
+          title:
+            data.reason === 'expired'
+              ? 'Session expired in another tab'
+              : 'Disconnected in another tab',
+          description: 'This tab has switched to Sandbox Mode immediately.',
+        });
+      } else if (data.type === 'SESSION_UPDATED') {
+        sessionExpiredNotifiedRef.current = false;
+        sealedSessionRef.current = data.sealedSession;
+        queryCache.clear();
+        clientRef.current.updateConfig({
+          mode: 'live',
+          region: data.region,
+          sealedSession: data.sealedSession,
+          onRateLimit: (rl) => setRateLimit(rl),
+          onSessionExpired: handleSessionExpired,
+          onSessionRefreshed: handleSessionRefreshed,
+        });
+        setRegion(data.region);
+        setMode('live');
+        setSessionExpiresAt(data.expiresAt);
+        setSessionMaxExpiresAt(data.maxExpiresAt);
+        setSessionIdleExpiresAt(data.idleExpiresAt);
+        setSessionRememberDays(data.rememberDays);
+        if (data.callerIdentity) {
+          setCallerIdentity(data.callerIdentity);
+        }
+        setSessionVersion((v) => v + 1);
+      }
+    };
+
+    return () => {
+      channel.close();
+      if (broadcastChannelRef.current === channel) {
+        broadcastChannelRef.current = null;
+      }
+    };
+  }, [resetToSandboxLocal, handleSessionExpired, handleSessionRefreshed, pushToast]);
 
   // Restore server-encrypted HttpOnly cookie session automatically on startup
   useEffect(() => {
@@ -197,11 +321,14 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
             sealedSession: info.sealedSession,
             onRateLimit: (rl) => setRateLimit(rl),
             onSessionExpired: handleSessionExpired,
+            onSessionRefreshed: handleSessionRefreshed,
           });
           setRegion(info.region);
           setMode('live');
           setSessionExpiresAt(info.expiresAt ?? null);
-          setSessionRememberDays(info.rememberDays ?? 30);
+          setSessionMaxExpiresAt(info.maxExpiresAt ?? null);
+          setSessionIdleExpiresAt(info.idleExpiresAt ?? null);
+          setSessionRememberDays(info.rememberDays ?? DEFAULT_REMEMBER_DAYS);
           setCallerIdentity(info.callerIdentity ?? { tokenName: 'Connected Access Token' });
         } else if (info.reason === 'revoked' || info.reason === 'expired') {
           pushToast({
@@ -225,7 +352,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [handleSessionExpired, pushToast]);
+  }, [handleSessionExpired, handleSessionRefreshed, pushToast]);
 
   // Global Cmd+K / Ctrl+K shortcut for Command Palette
   useEffect(() => {
@@ -330,7 +457,11 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   }, []);
 
   const connectLiveApi = useCallback(
-    async (newApiKey: string, newRegion: LDRegion, rememberDays: SessionDurationDays = 30) => {
+    async (
+      newApiKey: string,
+      newRegion: LDRegion,
+      rememberDays: SessionDurationDays = DEFAULT_REMEMBER_DAYS
+    ) => {
       const trimmed = newApiKey.trim();
       if (!trimmed) {
         throw new Error('Please enter a LaunchDarkly Personal or Service Access Token.');
@@ -345,22 +476,39 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         sealedSession: sessionInfo.sealedSession,
         onRateLimit: (info) => setRateLimit(info),
         onSessionExpired: handleSessionExpired,
+        onSessionRefreshed: handleSessionRefreshed,
       });
+      const resolvedIdentity = sessionInfo.callerIdentity ?? { tokenName: 'Connected Access Token' };
+      const resolvedRememberDays = sessionInfo.rememberDays ?? rememberDays;
       setRegion(newRegion);
       setMode('live');
       setSessionExpiresAt(sessionInfo.expiresAt ?? null);
-      setSessionRememberDays(sessionInfo.rememberDays ?? rememberDays);
+      setSessionMaxExpiresAt(sessionInfo.maxExpiresAt ?? null);
+      setSessionIdleExpiresAt(sessionInfo.idleExpiresAt ?? null);
+      setSessionRememberDays(resolvedRememberDays);
       setPersistentSecretConfigured(sessionInfo.persistentSecretConfigured);
-      setCallerIdentity(sessionInfo.callerIdentity ?? { tokenName: 'Connected Access Token' });
+      setCallerIdentity(resolvedIdentity);
       setSelectedFlagKey(null);
       setActiveProjectKeyState('');
       setActiveEnvKeyState('');
       setSessionVersion((v) => v + 1);
 
+      postSessionSync({
+        type: 'SESSION_UPDATED',
+        senderId: tabIdRef.current,
+        region: newRegion,
+        rememberDays: resolvedRememberDays,
+        expiresAt: sessionInfo.expiresAt ?? null,
+        maxExpiresAt: sessionInfo.maxExpiresAt ?? null,
+        idleExpiresAt: sessionInfo.idleExpiresAt ?? null,
+        callerIdentity: resolvedIdentity,
+        sealedSession: sessionInfo.sealedSession,
+      });
+
       const durationSummary =
         rememberDays > 0
           ? `Encrypted HttpOnly cookie saved for ${rememberDays} day${rememberDays === 1 ? '' : 's'}.`
-          : 'Active for this browser session only.';
+          : 'Active for this browser session (12h server cap).';
 
       pushToast({
         type: 'success',
@@ -370,7 +518,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
           : durationSummary,
       });
     },
-    [handleSessionExpired, pushToast]
+    [handleSessionExpired, handleSessionRefreshed, postSessionSync, pushToast]
   );
 
   const extendLiveSession = useCallback(
@@ -378,26 +526,44 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       const sessionInfo = await clientRef.current.extendSession(extendDays);
       sessionExpiredNotifiedRef.current = false;
       sealedSessionRef.current = sessionInfo.sealedSession;
+      const nextRegion = sessionInfo.region || region;
       clientRef.current.updateConfig({
         mode: 'live',
-        region: sessionInfo.region || region,
+        region: nextRegion,
         sealedSession: sessionInfo.sealedSession,
         onRateLimit: (info) => setRateLimit(info),
         onSessionExpired: handleSessionExpired,
+        onSessionRefreshed: handleSessionRefreshed,
       });
+      const resolvedRememberDays = sessionInfo.rememberDays ?? extendDays;
       setSessionExpiresAt(sessionInfo.expiresAt ?? null);
-      setSessionRememberDays(sessionInfo.rememberDays ?? extendDays);
+      setSessionMaxExpiresAt(sessionInfo.maxExpiresAt ?? null);
+      setSessionIdleExpiresAt(sessionInfo.idleExpiresAt ?? null);
+      setSessionRememberDays(resolvedRememberDays);
       setPersistentSecretConfigured(sessionInfo.persistentSecretConfigured);
       if (sessionInfo.callerIdentity) {
         setCallerIdentity(sessionInfo.callerIdentity);
       }
+
+      postSessionSync({
+        type: 'SESSION_UPDATED',
+        senderId: tabIdRef.current,
+        region: nextRegion,
+        rememberDays: resolvedRememberDays,
+        expiresAt: sessionInfo.expiresAt ?? null,
+        maxExpiresAt: sessionInfo.maxExpiresAt ?? null,
+        idleExpiresAt: sessionInfo.idleExpiresAt ?? null,
+        callerIdentity: sessionInfo.callerIdentity ?? callerIdentity,
+        sealedSession: sessionInfo.sealedSession,
+      });
+
       pushToast({
         type: 'success',
         title: `Session extended by ${extendDays} day${extendDays === 1 ? '' : 's'}`,
         description: 'Encrypted HttpOnly session cookie refreshed without re-entering your token.',
       });
     },
-    [region, handleSessionExpired, pushToast]
+    [region, callerIdentity, handleSessionExpired, handleSessionRefreshed, postSessionSync, pushToast]
   );
 
   const disconnectToSandbox = useCallback(async () => {
@@ -406,28 +572,18 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     } catch {
       // Proceed with local reset even if network fails
     }
-    sealedSessionRef.current = undefined;
-    queryCache.clear();
-    clientRef.current.updateConfig({
-      mode: 'sandbox',
-      region: 'us',
-      sealedSession: undefined,
-      onRateLimit: (info) => setRateLimit(info),
+    resetToSandboxLocal();
+    postSessionSync({
+      type: 'DISCONNECTED',
+      senderId: tabIdRef.current,
+      reason: 'logout',
     });
-    setMode('sandbox');
-    setSessionExpiresAt(null);
-    setRateLimit(null);
-    setCallerIdentity(SANDBOX_IDENTITY);
-    setSelectedFlagKey(null);
-    setActiveProjectKeyState('');
-    setActiveEnvKeyState('');
-    setSessionVersion((v) => v + 1);
     pushToast({
       type: 'info',
       title: 'Disconnected & forgotten',
       description: 'Encrypted session cookie cleared. Switched to Sandbox Mode.',
     });
-  }, [pushToast]);
+  }, [resetToSandboxLocal, postSessionSync, pushToast]);
 
   const resetSandbox = useCallback(async () => {
     queryCache.clear();
@@ -560,6 +716,8 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       region,
       sessionRestoring,
       sessionExpiresAt,
+      sessionMaxExpiresAt,
+      sessionIdleExpiresAt,
       sessionRememberDays,
       persistentSecretConfigured,
       callerIdentity,
@@ -615,6 +773,8 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       region,
       sessionRestoring,
       sessionExpiresAt,
+      sessionMaxExpiresAt,
+      sessionIdleExpiresAt,
       sessionRememberDays,
       persistentSecretConfigured,
       callerIdentity,

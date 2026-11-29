@@ -2,15 +2,27 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   ALLOWED_LD_ORIGINS,
   buildClearSessionCookieHeaders,
+  buildRefreshedPayload,
+  buildSetSessionCookieHeader,
+  clampLaunchDarklyQueryParams,
+  computeEffectiveExpiry,
   getHeader,
   handleSessionRequest,
+  isAllowedLaunchDarklyPath,
+  isEmbeddedPreviewRequest,
   isHttpsRequest,
+  isUnsafeProxyPath,
   isValidApiKeyFormat,
   readRawRequestBody,
   readSessionFromRequest,
+  sanitizeErrorMessage,
+  sealSession,
+  SESSION_EXPIRES_AT_HEADER,
+  SESSION_REFRESH_HEADER,
+  shouldRefreshSessionCookie,
   verifySameOriginRequest,
   type LDRegion,
-} from './_lib/sessionCrypto';
+} from './_lib/sessionCrypto.js';
 
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']);
 
@@ -44,6 +56,9 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
 
+  const isHttps = isHttpsRequest(req);
+  const isEmbedded = isEmbeddedPreviewRequest(req);
+
   try {
     const method = (req.method || 'GET').toUpperCase();
     if (!ALLOWED_METHODS.has(method)) {
@@ -64,9 +79,13 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
     }
 
     // Prefer decrypted HttpOnly session cookie (or sealed header fallback in strict iframes)
-    const { session, hadCookie } = readSessionFromRequest(req);
+    const readResult = readSessionFromRequest(req);
+    const { session, hadCookie } = readResult;
     let apiKey = session?.apiKey || '';
-    let regionParam: string = session?.region || (getHeader(req, 'x-ld-region') || 'us').toLowerCase();
+    // Strictly pin upstream host region to the sealed session whenever a session is active
+    const regionParam: string = session
+      ? session.region
+      : (getHeader(req, 'x-ld-region') || 'us').toLowerCase();
 
     if (!apiKey) {
       const headerKey = getHeader(req, 'x-ld-api-key')?.trim();
@@ -77,7 +96,7 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
 
     if (!apiKey) {
       if (hadCookie) {
-        res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttpsRequest(req)));
+        res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
       }
       sendJson(res, 401, {
         code: 'unauthorized',
@@ -104,6 +123,14 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
       rawLdPath = parsedUrl.pathname.replace(/^\/api\/ld\/?/, '');
     }
 
+    if (/^https?:\/\//i.test(rawLdPath.trim())) {
+      sendJson(res, 400, {
+        code: 'invalid_path',
+        message: 'Full URLs are not permitted in proxy requests.',
+      });
+      return;
+    }
+
     const normalizedPath = rawLdPath.startsWith('/') ? rawLdPath : `/${rawLdPath}`;
 
     let decodedPath: string;
@@ -117,20 +144,23 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
       return;
     }
 
-    const hasUnsafeSegment = (p: string) =>
-      p.includes('..') ||
-      p.includes('//') ||
-      p.includes('@') ||
-      p.includes('\\') ||
-      /[\x00-\x1f\x7f]/.test(p);
-
-    if (hasUnsafeSegment(normalizedPath) || hasUnsafeSegment(decodedPath)) {
+    if (isUnsafeProxyPath(normalizedPath) || isUnsafeProxyPath(decodedPath)) {
       sendJson(res, 400, {
         code: 'invalid_path',
         message: 'Invalid LaunchDarkly API path.',
       });
       return;
     }
+
+    if (!isAllowedLaunchDarklyPath(method, decodedPath)) {
+      sendJson(res, 403, {
+        code: 'path_not_allowed',
+        message: 'This LaunchDarkly API endpoint is not permitted by the proxy allowlist.',
+      });
+      return;
+    }
+
+    clampLaunchDarklyQueryParams(method, decodedPath, parsedUrl.searchParams);
 
     const targetUrl = new URL(`/api/v2${normalizedPath}`, baseOrigin);
     const searchString = parsedUrl.searchParams.toString();
@@ -197,6 +227,24 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
       return;
     }
 
+    // Handle 401, 403, and 429 distinctly: ONLY 401 clears the session cookie
+    if (upstreamRes.status === 401) {
+      if (hadCookie || session) {
+        res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
+      }
+    } else if (session && shouldRefreshSessionCookie(readResult)) {
+      const refreshedPayload = buildRefreshedPayload(session);
+      const refreshedSealed = sealSession(refreshedPayload);
+      res.setHeader(
+        'Set-Cookie',
+        buildSetSessionCookieHeader(refreshedSealed, refreshedPayload, isHttps, isEmbedded)
+      );
+      res.setHeader(SESSION_EXPIRES_AT_HEADER, String(computeEffectiveExpiry(refreshedPayload)));
+      if (isEmbedded) {
+        res.setHeader(SESSION_REFRESH_HEADER, refreshedSealed);
+      }
+    }
+
     const rateLimitHeaders = [
       'x-ratelimit-route-remaining',
       'x-ratelimit-global-remaining',
@@ -234,7 +282,8 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
       });
       return;
     }
-    const message = err instanceof Error ? err.message : 'Unexpected proxy error.';
+    const message =
+      err instanceof Error ? sanitizeErrorMessage(err.message) : 'Unexpected proxy error.';
     sendJson(res, 502, {
       code: 'upstream_error',
       message: `Unable to reach LaunchDarkly API: ${message}`,

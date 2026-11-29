@@ -21,6 +21,8 @@ export interface SessionInfo {
   region?: LDRegion;
   rememberDays?: SessionDurationDays;
   expiresAt?: number | null;
+  maxExpiresAt?: number | null;
+  idleExpiresAt?: number | null;
   persistentSecretConfigured: boolean;
   callerIdentity?: CallerIdentity | null;
   reason?: 'expired' | 'revoked';
