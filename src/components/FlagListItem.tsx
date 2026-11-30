@@ -19,6 +19,7 @@ import {
   normalizeHexColor,
 } from '../utils/formatters';
 
+import { resolveFlagLifecycle } from '../utils/flagLifecycle';
 import { FlagActivitySparkline } from './FlagActivitySparkline';
 
 export interface FlagRowHandlers {
@@ -34,6 +35,7 @@ export interface FlagRowHandlers {
 
 interface FlagItemProps {
   flag: FeatureFlag;
+  allEnvironments: Environment[];
   pinnedEnvironments: Environment[];
   loadingEnvKeys: Record<string, boolean>;
   togglingCell: string | null;
@@ -106,6 +108,7 @@ function resolveMaintainer(flag: FeatureFlag) {
 
 export const MemoizedDesktopFlagRow = React.memo(function DesktopFlagRow({
   flag,
+  allEnvironments,
   pinnedEnvironments,
   loadingEnvKeys,
   togglingCell,
@@ -117,6 +120,7 @@ export const MemoizedDesktopFlagRow = React.memo(function DesktopFlagRow({
   handlers,
 }: FlagItemProps) {
   const maintainer = resolveMaintainer(flag);
+  const lifecycle = resolveFlagLifecycle(flag, allEnvironments);
 
   return (
     <tr className="cv-row hover:bg-slate-50/70 dark:hover:bg-slate-800/25 transition-colors align-top">
@@ -153,6 +157,13 @@ export const MemoizedDesktopFlagRow = React.memo(function DesktopFlagRow({
                     style={{ backgroundColor: getVariationColorDot(idx) }}
                   />
                 ))}
+              </span>
+              <span
+                title={lifecycle.tooltip}
+                className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-md border text-[10.5px] font-medium leading-none tracking-tight shrink-0 ${lifecycle.badgeClass}`}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${lifecycle.dotClass}`} aria-hidden="true" />
+                {lifecycle.label}
               </span>
             </div>
 
@@ -377,6 +388,7 @@ export const MemoizedDesktopFlagRow = React.memo(function DesktopFlagRow({
 
 export const MemoizedMobileFlagCard = React.memo(function MobileFlagCard({
   flag,
+  allEnvironments,
   pinnedEnvironments,
   loadingEnvKeys,
   togglingCell,
@@ -387,6 +399,7 @@ export const MemoizedMobileFlagCard = React.memo(function MobileFlagCard({
   handlers,
 }: FlagItemProps) {
   const maintainer = resolveMaintainer(flag);
+  const lifecycle = resolveFlagLifecycle(flag, allEnvironments);
 
   return (
     <article
@@ -413,6 +426,13 @@ export const MemoizedMobileFlagCard = React.memo(function MobileFlagCard({
                   style={{ backgroundColor: getVariationColorDot(idx) }}
                 />
               ))}
+            </span>
+            <span
+              title={lifecycle.tooltip}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-medium leading-none tracking-tight shrink-0 ${lifecycle.badgeClass}`}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${lifecycle.dotClass}`} aria-hidden="true" />
+              {lifecycle.label}
             </span>
           </div>
 

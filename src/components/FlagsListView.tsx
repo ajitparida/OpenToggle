@@ -27,6 +27,7 @@ import React, {
 } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { Environment, FeatureFlag } from '../types/launchdarkly';
+import { resolveFlagLifecycle } from '../utils/flagLifecycle';
 import { normalizeHexColor, slugifyKey } from '../utils/formatters';
 import { buildFlagsCacheKey, queryCache } from '../utils/queryCache';
 import {
@@ -600,12 +601,18 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
           } else if (token.startsWith('kind:')) {
             const kv = token.slice(5);
             if (kv && !f.kind.toLowerCase().includes(kv)) return false;
+          } else if (token.startsWith('lifecycle:')) {
+            const lv = token.slice(10);
+            const lifecycleState = resolveFlagLifecycle(f, allEnvironments).state;
+            if (lv && !lifecycleState.includes(lv)) return false;
           } else {
+            const lifecycleLabel = resolveFlagLifecycle(f, allEnvironments).label.toLowerCase();
             const hit =
               nameLower.includes(token) ||
               keyLower.includes(token) ||
               descLower.includes(token) ||
               maintainerBlob.includes(token) ||
+              lifecycleLabel === token ||
               tagsLower.some((t) => t.includes(token));
             if (!hit) return false;
           }
@@ -628,7 +635,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
       );
     }
     return sorted;
-  }, [lifecycleScopedFlags, statusFilter, targetingFilter, tagFilter, deferredSearch, pinnedEnvKeys, sortBy]);
+  }, [lifecycleScopedFlags, statusFilter, targetingFilter, tagFilter, deferredSearch, pinnedEnvKeys, sortBy, allEnvironments]);
 
   const hasActiveFilters = Boolean(
     search.trim() ||
@@ -1478,6 +1485,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
               <MemoizedMobileFlagCard
                 key={flag.key}
                 flag={flag}
+                allEnvironments={allEnvironments}
                 pinnedEnvironments={pinnedEnvironments}
                 loadingEnvKeys={loadingEnvKeys}
                 togglingCell={togglingCell}
@@ -1593,6 +1601,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
                     <MemoizedDesktopFlagRow
                       key={flag.key}
                       flag={flag}
+                      allEnvironments={allEnvironments}
                       pinnedEnvironments={pinnedEnvironments}
                       loadingEnvKeys={loadingEnvKeys}
                       togglingCell={togglingCell}
