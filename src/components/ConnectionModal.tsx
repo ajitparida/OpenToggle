@@ -82,6 +82,18 @@ export function ConnectionModal() {
     activeProject,
   ]);
 
+  useEffect(() => {
+    if (!connectionModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting && !disconnecting) {
+        e.preventDefault();
+        setConnectionModalOpen(false);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [connectionModalOpen, submitting, disconnecting, setConnectionModalOpen]);
+
   if (!connectionModalOpen) return null;
 
   const selectedEnv =

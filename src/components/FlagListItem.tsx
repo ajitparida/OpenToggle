@@ -19,6 +19,8 @@ import {
   normalizeHexColor,
 } from '../utils/formatters';
 
+import { FlagActivitySparkline } from './FlagActivitySparkline';
+
 export interface FlagRowHandlers {
   onOpenFlag: (flagKey: string, envKey?: string) => void;
   onToggleEnv: (flag: FeatureFlag, env: Environment) => void;
@@ -38,6 +40,8 @@ interface FlagItemProps {
   copiedKey: string | null;
   selected: boolean;
   isMenuOpen: boolean;
+  activityCounts?: number[];
+  activityLoading?: boolean;
   handlers: FlagRowHandlers;
 }
 
@@ -108,6 +112,8 @@ export const MemoizedDesktopFlagRow = React.memo(function DesktopFlagRow({
   copiedKey,
   selected,
   isMenuOpen,
+  activityCounts,
+  activityLoading,
   handlers,
 }: FlagItemProps) {
   const maintainer = resolveMaintainer(flag);
@@ -293,6 +299,17 @@ export const MemoizedDesktopFlagRow = React.memo(function DesktopFlagRow({
         );
       })}
 
+      {/* 30-Day Change Activity Sparkline */}
+      <td className="py-4 px-4 align-middle whitespace-nowrap">
+        <FlagActivitySparkline
+          flagKey={flag.key}
+          flagName={flag.name}
+          counts={activityCounts}
+          loading={activityLoading}
+          onOpenHistory={handlers.onOpenHistory}
+        />
+      </td>
+
       {/* Trailing Row Actions Menu */}
       <td className="py-4 px-3 text-center border-l border-slate-200/80 dark:border-slate-800 relative">
         <button
@@ -365,6 +382,8 @@ export const MemoizedMobileFlagCard = React.memo(function MobileFlagCard({
   togglingCell,
   copiedKey,
   isMenuOpen,
+  activityCounts,
+  activityLoading,
   handlers,
 }: FlagItemProps) {
   const maintainer = resolveMaintainer(flag);
@@ -475,6 +494,19 @@ export const MemoizedMobileFlagCard = React.memo(function MobileFlagCard({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Compact 30-Day Activity Sparkline Strip */}
+      <div className="px-4 pb-2.5 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+        <span>30d activity</span>
+        <FlagActivitySparkline
+          flagKey={flag.key}
+          flagName={flag.name}
+          counts={activityCounts}
+          loading={activityLoading}
+          compact
+          onOpenHistory={handlers.onOpenHistory}
+        />
       </div>
 
       {/* Direct Per-Pinned-Environment Touch Rows */}

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from 'react';
+import { Component, lazy, Suspense, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import { FlagsListView } from './components/FlagsListView';
 import { MobileBottomTabBar, MobileTopHeader } from './components/MobileNavShell';
 import { SessionExpiryBanner } from './components/SessionExpiryBanner';
@@ -6,6 +6,7 @@ import { Sidebar } from './components/Sidebar';
 import { ToastContainer } from './components/ToastContainer';
 import { TopBar } from './components/TopBar';
 import { useWorkspace, WorkspaceProvider } from './context/WorkspaceContext';
+import { hasOpenModalDialog, isEditableTarget } from './utils/keyboard';
 
 // Code-split secondary views and heavy drawers/modals so initial paint stays fast
 const FlagDetailView = lazy(() =>
@@ -35,6 +36,79 @@ const ConnectionModal = lazy(() =>
 const ReviewSaveModal = lazy(() =>
   import('./components/ReviewSaveModal').then((m) => ({ default: m.ReviewSaveModal }))
 );
+const KeyboardShortcutsModal = lazy(() =>
+  import('./components/KeyboardShortcutsModal').then((m) => ({ default: m.KeyboardShortcutsModal }))
+);
+
+interface ViewErrorBoundaryProps {
+  resetKey: string;
+  onReset?: () => void;
+  resetLabel?: string;
+  children: ReactNode;
+}
+
+interface ViewErrorBoundaryState {
+  error: Error | null;
+}
+
+class ViewErrorBoundary extends Component<ViewErrorBoundaryProps, ViewErrorBoundaryState> {
+  state: ViewErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): ViewErrorBoundaryState {
+    return { error };
+  }
+
+  componentDidUpdate(prevProps: ViewErrorBoundaryProps) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  componentDidCatch(_error: Error, _info: ErrorInfo) {
+    // Handled by fallback UI
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="p-6 max-w-3xl mx-auto w-full">
+          <div className="p-5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1 min-w-0">
+              <div className="text-sm font-semibold text-red-800 dark:text-red-200">
+                Unable to render this view
+              </div>
+              <p className="text-xs text-red-700 dark:text-red-300 break-words">
+                {this.state.error.message || 'An unexpected rendering error occurred.'}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => this.setState({ error: null })}
+                className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-800 text-xs font-medium text-red-800 dark:text-red-200"
+              >
+                Retry
+              </button>
+              {this.props.onReset && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    this.setState({ error: null });
+                    this.props.onReset?.();
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-[#18181B] dark:bg-white text-white dark:text-slate-900 text-xs font-semibold"
+                >
+                  {this.props.resetLabel || 'Back to flags'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 function ViewFallback() {
   return (
@@ -49,7 +123,9 @@ function ViewFallback() {
 function ConsoleShell() {
   const {
     activeNav,
+    activeProjectKey,
     selectedFlagKey,
+    setSelectedFlagKey,
     commandPaletteOpen,
     connectionModalOpen,
     pendingReview,
@@ -58,6 +134,26 @@ function ConsoleShell() {
   const [createFlagOpen, setCreateFlagOpen] = useState(false);
   const [createSegmentOpen, setCreateSegmentOpen] = useState(false);
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  // Open Keyboard Shortcuts modal on '?' when not typing in an input or inside another dialog
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === '?' &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !isEditableTarget(e.target) &&
+        !hasOpenModalDialog()
+      ) {
+        e.preventDefault();
+        setShortcutsOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const primaryAction =
     activeNav === 'segments'
@@ -69,7 +165,10 @@ function ConsoleShell() {
   return (
     <div className="min-h-screen flex bg-white dark:bg-[#0D1117] text-slate-900 dark:text-slate-100">
       {/* Desktop collapsible sidebar */}
-      <Sidebar onCreateFlag={() => setCreateFlagOpen(true)} />
+      <Sidebar
+        onCreateFlag={() => setCreateFlagOpen(true)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+      />
 
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Compact sticky mobile top header (< 1024px) */}
@@ -85,41 +184,47 @@ function ConsoleShell() {
         />
 
         <main className="flex-1 min-w-0 flex flex-col pb-[76px] lg:pb-0">
-          {activeNav === 'flags' &&
-            (selectedFlagKey ? (
+          <ViewErrorBoundary
+            resetKey={`${activeNav}:${activeProjectKey}:${selectedFlagKey || ''}`}
+            onReset={selectedFlagKey ? () => setSelectedFlagKey(null) : undefined}
+            resetLabel="Back to flags"
+          >
+            {activeNav === 'flags' &&
+              (selectedFlagKey ? (
+                <Suspense fallback={<ViewFallback />}>
+                  <FlagDetailView key={`${activeProjectKey}:${selectedFlagKey}`} />
+                </Suspense>
+              ) : (
+                <FlagsListView onOpenCreateFlag={() => setCreateFlagOpen(true)} />
+              ))}
+            {activeNav === 'segments' && (
               <Suspense fallback={<ViewFallback />}>
-                <FlagDetailView />
+                <SegmentsView
+                  createOpen={createSegmentOpen}
+                  onCloseCreate={() => setCreateSegmentOpen(false)}
+                  onOpenCreate={() => setCreateSegmentOpen(true)}
+                />
               </Suspense>
-            ) : (
-              <FlagsListView onOpenCreateFlag={() => setCreateFlagOpen(true)} />
-            ))}
-          {activeNav === 'segments' && (
-            <Suspense fallback={<ViewFallback />}>
-              <SegmentsView
-                createOpen={createSegmentOpen}
-                onCloseCreate={() => setCreateSegmentOpen(false)}
-                onOpenCreate={() => setCreateSegmentOpen(true)}
-              />
-            </Suspense>
-          )}
-          {activeNav === 'contexts' && (
-            <Suspense fallback={<ViewFallback />}>
-              <ContextsView />
-            </Suspense>
-          )}
-          {activeNav === 'audit' && (
-            <Suspense fallback={<ViewFallback />}>
-              <AuditLogView />
-            </Suspense>
-          )}
-          {activeNav === 'projects' && (
-            <Suspense fallback={<ViewFallback />}>
-              <ProjectsEnvsView
-                createProjectOpen={createProjectOpen}
-                onCloseCreateProject={() => setCreateProjectOpen(false)}
-              />
-            </Suspense>
-          )}
+            )}
+            {activeNav === 'contexts' && (
+              <Suspense fallback={<ViewFallback />}>
+                <ContextsView />
+              </Suspense>
+            )}
+            {activeNav === 'audit' && (
+              <Suspense fallback={<ViewFallback />}>
+                <AuditLogView />
+              </Suspense>
+            )}
+            {activeNav === 'projects' && (
+              <Suspense fallback={<ViewFallback />}>
+                <ProjectsEnvsView
+                  createProjectOpen={createProjectOpen}
+                  onCloseCreateProject={() => setCreateProjectOpen(false)}
+                />
+              </Suspense>
+            )}
+          </ViewErrorBoundary>
         </main>
       </div>
 
@@ -136,6 +241,12 @@ function ConsoleShell() {
         )}
         {connectionModalOpen && <ConnectionModal />}
         {pendingReview && <ReviewSaveModal />}
+        {shortcutsOpen && (
+          <KeyboardShortcutsModal
+            open={shortcutsOpen}
+            onClose={() => setShortcutsOpen(false)}
+          />
+        )}
       </Suspense>
 
       <SessionExpiryBanner />

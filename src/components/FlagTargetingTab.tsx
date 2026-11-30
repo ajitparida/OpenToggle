@@ -98,17 +98,34 @@ export function FlagTargetingTab({
   } = useWorkspace();
 
   const originalConfig = useMemo<FlagEnvironmentConfig>(() => {
-    const existing = flag.environments[activeEnvKey];
-    if (existing) return structuredClone(existing);
+    const fallbackOffVariation = (flag.variations || []).length > 1 ? 1 : 0;
+    const existing = flag.environments?.[activeEnvKey];
+    if (existing) {
+      const cloned = structuredClone(existing);
+      return {
+        ...cloned,
+        on: Boolean(cloned.on),
+        archived: Boolean(cloned.archived),
+        lastModified: cloned.lastModified ?? Date.now(),
+        version: cloned.version ?? 1,
+        targets: Array.isArray(cloned.targets) ? cloned.targets : [],
+        contextTargets: Array.isArray(cloned.contextTargets) ? cloned.contextTargets : undefined,
+        rules: Array.isArray(cloned.rules) ? cloned.rules : [],
+        fallthrough: cloned.fallthrough || { variation: 0 },
+        offVariation:
+          typeof cloned.offVariation === 'number' ? cloned.offVariation : fallbackOffVariation,
+        prerequisites: Array.isArray(cloned.prerequisites) ? cloned.prerequisites : [],
+      };
+    }
     return {
       on: false,
-      archived: flag.archived,
+      archived: Boolean(flag.archived),
       lastModified: Date.now(),
       version: 1,
       targets: [],
       rules: [],
       fallthrough: { variation: 0 },
-      offVariation: flag.variations.length > 1 ? 1 : 0,
+      offVariation: fallbackOffVariation,
       prerequisites: [],
     };
   }, [flag, activeEnvKey]);

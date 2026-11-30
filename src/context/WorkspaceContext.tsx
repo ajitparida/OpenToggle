@@ -22,6 +22,11 @@ import {
   saveProjectPinnedEnvs,
   type PinnedEnvsMap,
 } from '../utils/pinnedEnvsStorage';
+import {
+  focusPrimarySearchInput,
+  hasOpenModalDialog,
+  isEditableTarget,
+} from '../utils/keyboard';
 import { queryCache } from '../utils/queryCache';
 import { ToastProvider, useToastActions } from './ToastContext';
 
@@ -475,16 +480,132 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     };
   }, [sessionRestoring, mode, region, sessionVersion, checkApiHealthNow]);
 
-  // Global Cmd+K / Ctrl+K shortcut for Command Palette
+  // Global keyboard shortcuts: Cmd/Ctrl+K (Command Palette), 1-5 & G-chords (Main Nav), / (Focus Search), Esc (Blur Search)
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setCommandPaletteOpen((prev) => !prev);
+    let chordPending = false;
+    let chordTimer: number | undefined;
+
+    const clearChord = () => {
+      chordPending = false;
+      if (chordTimer !== undefined) {
+        window.clearTimeout(chordTimer);
+        chordTimer = undefined;
       }
     };
+
+    const navigateTo = (nav: NavSection) => {
+      setActiveNavState(nav);
+      setSelectedFlagKey(null);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Cmd+K / Ctrl+K always toggles the Command Palette
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        clearChord();
+        setCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      // Cmd+/ or Ctrl+/ focuses active view's search input when no modal is open
+      if ((e.metaKey || e.ctrlKey) && e.key === '/' && !hasOpenModalDialog()) {
+        if (focusPrimarySearchInput()) {
+          e.preventDefault();
+        }
+        return;
+      }
+
+      // Esc inside a search input blurs it cleanly when no modal dialog is open
+      if (
+        e.key === 'Escape' &&
+        !hasOpenModalDialog() &&
+        e.target instanceof HTMLInputElement &&
+        e.target.dataset.shortcutSearch
+      ) {
+        e.target.blur();
+        return;
+      }
+
+      // Ignore single-key shortcuts when modifiers are held, typing in inputs, or inside a modal/drawer
+      if (e.metaKey || e.ctrlKey || e.altKey || isEditableTarget(e.target) || hasOpenModalDialog()) {
+        clearChord();
+        return;
+      }
+
+      const lower = e.key.toLowerCase();
+
+      // '/' focuses the primary search input on the active view
+      if (e.key === '/' && !e.shiftKey) {
+        clearChord();
+        if (focusPrimarySearchInput()) {
+          e.preventDefault();
+        }
+        return;
+      }
+
+      // Handle second key of G-chord navigation (G then F/S/C/H/P)
+      if (chordPending) {
+        clearChord();
+        if (lower === 'f') {
+          e.preventDefault();
+          navigateTo('flags');
+          return;
+        }
+        if (lower === 's') {
+          e.preventDefault();
+          navigateTo('segments');
+          return;
+        }
+        if (lower === 'c') {
+          e.preventDefault();
+          navigateTo('contexts');
+          return;
+        }
+        if (lower === 'h' || lower === 'a') {
+          e.preventDefault();
+          navigateTo('audit');
+          return;
+        }
+        if (lower === 'p') {
+          e.preventDefault();
+          navigateTo('projects');
+          return;
+        }
+      }
+
+      // Start G-chord
+      if (lower === 'g' && !e.shiftKey) {
+        chordPending = true;
+        chordTimer = window.setTimeout(clearChord, 900);
+        return;
+      }
+
+      // Direct numeric tab switching (1-5) for main navigation tabs
+      if (!e.shiftKey) {
+        if (e.key === '1') {
+          e.preventDefault();
+          navigateTo('flags');
+        } else if (e.key === '2') {
+          e.preventDefault();
+          navigateTo('segments');
+        } else if (e.key === '3') {
+          e.preventDefault();
+          navigateTo('contexts');
+        } else if (e.key === '4') {
+          e.preventDefault();
+          navigateTo('audit');
+        } else if (e.key === '5') {
+          e.preventDefault();
+          navigateTo('projects');
+        }
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      clearChord();
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   // Sync theme to documentElement

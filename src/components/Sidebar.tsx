@@ -7,6 +7,7 @@ import {
   FolderKanban,
   History,
   Home,
+  Keyboard,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -24,9 +25,10 @@ import { getInitials } from '../utils/formatters';
 
 interface SidebarProps {
   onCreateFlag: () => void;
+  onOpenShortcuts: () => void;
 }
 
-export function Sidebar({ onCreateFlag }: SidebarProps) {
+export function Sidebar({ onCreateFlag, onOpenShortcuts }: SidebarProps) {
   const {
     mode,
     region,
@@ -55,8 +57,17 @@ export function Sidebar({ onCreateFlag }: SidebarProps) {
         setProjectMenuOpen(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setProjectMenuOpen(false);
+      }
+    };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   const initials = getInitials(
@@ -114,11 +125,11 @@ export function Sidebar({ onCreateFlag }: SidebarProps) {
         <nav className="flex-1 flex flex-col items-center gap-1" aria-label="Workspace navigation">
           {(
             [
-              ['flags', 'Flags', Flag],
-              ['segments', 'Segments', Users],
-              ['contexts', 'Contexts', Users],
-              ['audit', 'Change history', History],
-              ['projects', 'Projects & envs', FolderKanban],
+              ['flags', 'Flags (1)', Flag],
+              ['segments', 'Segments (2)', Users],
+              ['contexts', 'Contexts (3)', Users],
+              ['audit', 'Change history (4)', History],
+              ['projects', 'Projects & envs (5)', FolderKanban],
             ] as [NavSection, string, typeof Flag][]
           ).map(([id, label, Icon]) => {
             const active = activeNav === id;
@@ -141,6 +152,14 @@ export function Sidebar({ onCreateFlag }: SidebarProps) {
         </nav>
 
         <div className="flex flex-col items-center gap-2 pt-2 border-t border-slate-200 dark:border-slate-800 w-full">
+          <button
+            type="button"
+            onClick={onOpenShortcuts}
+            title="Keyboard shortcuts (?)"
+            className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <Keyboard className="w-4 h-4" />
+          </button>
           <button
             type="button"
             onClick={toggleTheme}
@@ -322,6 +341,7 @@ export function Sidebar({ onCreateFlag }: SidebarProps) {
               <button
                 type="button"
                 onClick={() => navigate('flags')}
+                title="Flags (1)"
                 className={`relative w-full text-left pl-4 pr-2.5 py-1.5 rounded-md text-[13px] transition-colors flex items-center justify-between ${
                   activeNav === 'flags'
                     ? 'bg-slate-100 dark:bg-slate-800/80 text-slate-900 dark:text-white font-semibold'
@@ -336,6 +356,7 @@ export function Sidebar({ onCreateFlag }: SidebarProps) {
                   }`}
                 />
                 <span>Flags</span>
+                <kbd className="text-[10px] font-mono text-slate-400 dark:text-slate-500">1</kbd>
               </button>
             </div>
           </div>
@@ -361,17 +382,18 @@ export function Sidebar({ onCreateFlag }: SidebarProps) {
               <div className="pl-2 space-y-0.5">
                 {(
                   [
-                    ['segments', 'Segments'],
-                    ['contexts', 'Contexts'],
-                  ] as [NavSection, string][]
-                ).map(([id, label]) => {
+                    ['segments', 'Segments', '2'],
+                    ['contexts', 'Contexts', '3'],
+                  ] as [NavSection, string, string][]
+                ).map(([id, label, shortcut]) => {
                   const active = activeNav === id;
                   return (
                     <button
                       key={id}
                       type="button"
                       onClick={() => navigate(id)}
-                      className={`relative w-full text-left pl-4 pr-2.5 py-1.5 rounded-md text-[13px] transition-colors ${
+                      title={`${label} (${shortcut})`}
+                      className={`relative w-full text-left pl-4 pr-2.5 py-1.5 rounded-md text-[13px] transition-colors flex items-center justify-between ${
                         active
                           ? 'bg-slate-100 dark:bg-slate-800/80 text-slate-900 dark:text-white font-semibold'
                           : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/50 hover:text-slate-900 dark:hover:text-white'
@@ -385,6 +407,9 @@ export function Sidebar({ onCreateFlag }: SidebarProps) {
                         }`}
                       />
                       <span>{label}</span>
+                      <kbd className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
+                        {shortcut}
+                      </kbd>
                     </button>
                   );
                 })}
@@ -397,27 +422,35 @@ export function Sidebar({ onCreateFlag }: SidebarProps) {
             <button
               type="button"
               onClick={() => navigate('audit')}
-              className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-[13px] transition-colors ${
+              title="Change history (4)"
+              className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md text-[13px] transition-colors ${
                 activeNav === 'audit'
                   ? 'bg-slate-100 dark:bg-slate-800/80 text-slate-900 dark:text-white font-semibold'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              <History className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
-              <span>Change history</span>
+              <span className="flex items-center gap-2 min-w-0">
+                <History className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                <span className="truncate">Change history</span>
+              </span>
+              <kbd className="text-[10px] font-mono text-slate-400 dark:text-slate-500">4</kbd>
             </button>
 
             <button
               type="button"
               onClick={() => navigate('projects')}
-              className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-[13px] transition-colors ${
+              title="Projects & envs (5)"
+              className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md text-[13px] transition-colors ${
                 activeNav === 'projects'
                   ? 'bg-slate-100 dark:bg-slate-800/80 text-slate-900 dark:text-white font-semibold'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              <FolderKanban className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
-              <span>Projects & envs</span>
+              <span className="flex items-center gap-2 min-w-0">
+                <FolderKanban className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                <span className="truncate">Projects & envs</span>
+              </span>
+              <kbd className="text-[10px] font-mono text-slate-400 dark:text-slate-500">5</kbd>
             </button>
           </div>
         </nav>
@@ -443,8 +476,18 @@ export function Sidebar({ onCreateFlag }: SidebarProps) {
         <div className="flex items-center gap-1">
           <button
             type="button"
+            onClick={onOpenShortcuts}
+            title="Keyboard shortcuts (?)"
+            aria-label="Keyboard shortcuts"
+            className="p-1.5 rounded-md text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white transition-colors"
+          >
+            <Keyboard className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
             onClick={() => navigate('projects')}
-            title="Projects & environment settings"
+            title="Projects & environment settings (5)"
             className={`p-1.5 rounded-md transition-colors ${
               activeNav === 'projects'
                 ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white'

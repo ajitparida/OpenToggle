@@ -29,6 +29,7 @@ interface PaletteItem {
   keywords: string;
   swatch?: string;
   variationCount?: number;
+  shortcut?: string;
   icon: 'flag' | 'view' | 'project' | 'env' | 'action';
   action: () => void;
 }
@@ -121,6 +122,7 @@ export function CommandPaletteModal({ onCreateFlag }: CommandPaletteModalProps) 
         label: 'Flags',
         sublabel: 'Multi-environment feature flags matrix',
         keywords: 'feature flags list matrix toggle',
+        shortcut: '1',
         icon: 'view',
         action: () => {
           setActiveNav('flags');
@@ -134,6 +136,7 @@ export function CommandPaletteModal({ onCreateFlag }: CommandPaletteModalProps) 
         label: 'Segments',
         sublabel: 'Reusable audience segments',
         keywords: 'segments audiences targeting groups',
+        shortcut: '2',
         icon: 'view',
         action: () => {
           setActiveNav('segments');
@@ -146,6 +149,7 @@ export function CommandPaletteModal({ onCreateFlag }: CommandPaletteModalProps) 
         label: 'Contexts',
         sublabel: 'Inspect contexts and test flag evaluations',
         keywords: 'contexts users devices evaluate simulator',
+        shortcut: '3',
         icon: 'view',
         action: () => {
           setActiveNav('contexts');
@@ -158,6 +162,7 @@ export function CommandPaletteModal({ onCreateFlag }: CommandPaletteModalProps) 
         label: 'Change history',
         sublabel: 'Audit log across projects and environments',
         keywords: 'audit log change history events activity',
+        shortcut: '4',
         icon: 'view',
         action: () => {
           setActiveNav('audit');
@@ -170,6 +175,7 @@ export function CommandPaletteModal({ onCreateFlag }: CommandPaletteModalProps) 
         label: 'Projects & environments',
         sublabel: 'Manage SDK keys, environments, and guardrails',
         keywords: 'projects environments sdk keys settings',
+        shortcut: '5',
         icon: 'view',
         action: () => {
           setActiveNav('projects');
@@ -284,6 +290,19 @@ export function CommandPaletteModal({ onCreateFlag }: CommandPaletteModalProps) 
   useEffect(() => {
     setSelectedIndex(0);
   }, [query]);
+
+  // Document-level Escape handler so Esc closes the palette regardless of focused element
+  useEffect(() => {
+    if (!commandPaletteOpen) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setCommandPaletteOpen(false);
+      }
+    };
+    document.addEventListener('keydown', onEsc);
+    return () => document.removeEventListener('keydown', onEsc);
+  }, [commandPaletteOpen, setCommandPaletteOpen]);
 
   if (!commandPaletteOpen) return null;
 
@@ -430,9 +449,16 @@ export function CommandPaletteModal({ onCreateFlag }: CommandPaletteModalProps) 
                           )}
                         </div>
                       </div>
-                      {active && (
-                        <span className="text-[11px] font-mono text-slate-400 shrink-0">↵</span>
-                      )}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {item.shortcut && (
+                          <kbd className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                            {item.shortcut}
+                          </kbd>
+                        )}
+                        {active && (
+                          <span className="text-[11px] font-mono text-slate-400">↵</span>
+                        )}
+                      </div>
                     </button>
                   );
                 })}
@@ -446,6 +472,8 @@ export function CommandPaletteModal({ onCreateFlag }: CommandPaletteModalProps) 
             <span>↑↓ navigate</span>
             <span>↵ select</span>
             <span>esc close</span>
+            <span>1–5 tabs</span>
+            <span>/ search</span>
           </div>
           <span className="font-mono">⌘K</span>
         </div>

@@ -9,7 +9,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { Environment, Project } from '../types/launchdarkly';
 import { maskSecret, normalizeHexColor, slugifyKey } from '../utils/formatters';
@@ -61,6 +61,22 @@ export function ProjectsEnvsView({
   const [envTtl, setEnvTtl] = useState(0);
   const [creatingEnv, setCreatingEnv] = useState(false);
   const [envErr, setEnvErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!createProjectOpen && !envModalProject) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (envModalProject && !creatingEnv) {
+        e.preventDefault();
+        setEnvModalProject(null);
+      } else if (createProjectOpen && !creatingProj) {
+        e.preventDefault();
+        onCloseCreateProject();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [createProjectOpen, creatingProj, envModalProject, creatingEnv, onCloseCreateProject]);
 
   const toggleReveal = (id: string) => {
     setRevealedSecrets((prev) => ({ ...prev, [id]: !prev[id] }));

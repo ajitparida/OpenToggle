@@ -2,6 +2,7 @@ import {
   AlertCircle,
   Archive,
   ArchiveRestore,
+  ArrowUpDown,
   Check,
   ChevronDown,
   CircleDashed,
@@ -43,9 +44,40 @@ interface FlagsListViewProps {
 }
 
 type StatusFilter = 'active' | 'archived' | 'temporary';
+type TargetingStateFilter = 'all' | 'on' | 'off' | 'mixed';
+type FlagSortOrder = 'name-asc' | 'name-desc' | 'newest' | 'modified';
 
 const WINDOW_BATCH_SIZE = 35;
 const FLAGS_CACHE_TTL_MS = 25_000;
+const ACTIVITY_CACHE_TTL_MS = 60_000;
+
+function getFlagTargetingState(flag: FeatureFlag, envKeys: string[]): 'on' | 'off' | 'mixed' {
+  if (envKeys.length === 0) {
+    const cfgs = Object.values(flag.environments || {});
+    if (cfgs.length === 0) return 'off';
+    const onCount = cfgs.filter((c) => Boolean(c?.on)).length;
+    if (onCount === 0) return 'off';
+    if (onCount === cfgs.length) return 'on';
+    return 'mixed';
+  }
+  let onCount = 0;
+  for (const key of envKeys) {
+    if (flag.environments?.[key]?.on) onCount += 1;
+  }
+  if (onCount === 0) return 'off';
+  if (onCount === envKeys.length) return 'on';
+  return 'mixed';
+}
+
+function getFlagLatestModified(flag: FeatureFlag, envKeys: string[]): number {
+  let latest = flag.creationDate || 0;
+  const keys = envKeys.length > 0 ? envKeys : Object.keys(flag.environments || {});
+  for (const key of keys) {
+    const mod = flag.environments?.[key]?.lastModified;
+    if (typeof mod === 'number' && mod > latest) latest = mod;
+  }
+  return latest;
+}
 
 export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
   const {
@@ -77,12 +109,16 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
   const [revalidating, setRevalidating] = useState(false);
   const [loadingArchived, setLoadingArchived] = useState(false);
   const [loadingEnvKeys, setLoadingEnvKeys] = useState<Record<string, boolean>>({});
+  const [flagActivityMap, setFlagActivityMap] = useState<Record<string, number[]>>({});
+  const [activityLoading, setActivityLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [search, setSearch] = useState('');
   const deferredSearch = useDeferredValue(search);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('active');
+  const [targetingFilter, setTargetingFilter] = useState<TargetingStateFilter>('all');
   const [tagFilter, setTagFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<FlagSortOrder>('name-asc');
   const [visibleLimit, setVisibleLimit] = useState<number>(WINDOW_BATCH_SIZE);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [togglingCell, setTogglingCell] = useState<string | null>(null);
@@ -103,6 +139,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
   const [envCritical, setEnvCritical] = useState(false);
   const [creatingEnv, setCreatingEnv] = useState(false);
 
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const menuContainerRef = useRef<HTMLDivElement>(null);
   const mobileCardsRef = useRef<HTMLDivElement>(null);
   const headerPinMenuRef = useRef<HTMLDivElement>(null);
@@ -115,6 +152,11 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
   // Stale async request guards
   const activeReqSeqRef = useRef(0);
   const archivedReqSeqRef = useRef(0);
+  const activityReqSeqRef = useRef(0);
+  const lastActivityVersionRef = useRef<{ projectKey: string; dataVersion: number }>({
+    projectKey: '',
+    dataVersion: -1,
+  });
   const activeProjectKeyRef = useRef(activeProjectKey);
   activeProjectKeyRef.current = activeProjectKey;
 
@@ -149,6 +191,12 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
       if (e.key === 'Escape') {
         setEnvPickerAnchor(null);
         setOpenMenuFlagKey(null);
+        if (createEnvOpen && !creatingEnv) {
+          setCreateEnvOpen(false);
+        }
+        if (historyFlagKey) {
+          setHistoryFlagKey(null);
+        }
       }
     };
     document.addEventListener('mousedown', onDocClick);
@@ -157,7 +205,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
       document.removeEventListener('mousedown', onDocClick);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, []);
+  }, [createEnvOpen, creatingEnv, historyFlagKey]);
 
   useEffect(() => {
     if (envPickerAnchor) {
@@ -170,10 +218,17 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
 
   const pinnedSignature = useMemo(() => pinnedEnvKeys.join(','), [pinnedEnvKeys]);
 
-  // Reset progressive list window when search/filters/project change
+  // Reset progressive list window when search/filters/project/sort change
   useEffect(() => {
     setVisibleLimit(WINDOW_BATCH_SIZE);
-  }, [deferredSearch, statusFilter, tagFilter, activeProjectKey]);
+  }, [deferredSearch, statusFilter, targetingFilter, tagFilter, sortBy, activeProjectKey]);
+
+  // Reset "mixed" filter if user unpins down to 1 environment
+  useEffect(() => {
+    if (pinnedEnvKeys.length <= 1 && targetingFilter === 'mixed') {
+      setTargetingFilter('all');
+    }
+  }, [pinnedEnvKeys.length, targetingFilter]);
 
   // Full refresh of active flags scoped ONLY to currently pinned environments with SWR in-memory cache
   const loadActiveFlagsFull = useCallback(
@@ -395,12 +450,62 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
     loadArchivedFlags,
   ]);
 
+  const loadFlagActivity = useCallback(
+    async (forceNetwork = false) => {
+      if (!activeProjectKey) return;
+      const reqSeq = ++activityReqSeqRef.current;
+      const targetProjectKey = activeProjectKey;
+      const cacheKey = `activity30d:${mode}:${region}:${targetProjectKey}`;
+
+      const cached = !forceNetwork
+        ? queryCache.get<Record<string, number[]>>(cacheKey, ACTIVITY_CACHE_TTL_MS)
+        : null;
+
+      if (cached) {
+        setFlagActivityMap(cached.data);
+        setActivityLoading(false);
+        if (cached.isFresh) return;
+      } else {
+        setActivityLoading(true);
+      }
+
+      try {
+        const data = await queryCache.fetchDeduped(cacheKey, () =>
+          client.getProjectFlagActivity(targetProjectKey, 30)
+        );
+        if (reqSeq !== activityReqSeqRef.current || activeProjectKeyRef.current !== targetProjectKey) {
+          return;
+        }
+        setFlagActivityMap(data);
+      } catch {
+        // Non-blocking: sparkline degrades gracefully when audit history is unavailable
+      } finally {
+        if (reqSeq === activityReqSeqRef.current) {
+          setActivityLoading(false);
+        }
+      }
+    },
+    [client, mode, region, activeProjectKey]
+  );
+
+  useEffect(() => {
+    if (!activeProjectKey) return;
+    const prev = lastActivityVersionRef.current;
+    const mutated =
+      prev.projectKey === activeProjectKey &&
+      prev.dataVersion !== -1 &&
+      prev.dataVersion !== dataVersion;
+    lastActivityVersionRef.current = { projectKey: activeProjectKey, dataVersion };
+    void loadFlagActivity(mutated);
+  }, [activeProjectKey, dataVersion, loadFlagActivity]);
+
   const handleManualRefresh = () => {
     if (statusFilter === 'archived') {
       void loadArchivedFlags(true);
     } else {
       void loadActiveFlagsFull(pinnedEnvKeys, true);
     }
+    void loadFlagActivity(true);
   };
 
   const allEnvironments = useMemo(
@@ -427,22 +532,118 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
     return Array.from(set).sort();
   }, [sourceFlags]);
 
+  const lifecycleScopedFlags = useMemo(
+    () =>
+      statusFilter === 'temporary' ? sourceFlags.filter((f) => f.temporary) : sourceFlags,
+    [sourceFlags, statusFilter]
+  );
+
+  const targetingCounts = useMemo(() => {
+    let on = 0;
+    let off = 0;
+    let mixed = 0;
+    for (const f of lifecycleScopedFlags) {
+      const state = getFlagTargetingState(f, pinnedEnvKeys);
+      if (state === 'on') on += 1;
+      else if (state === 'off') off += 1;
+      else mixed += 1;
+    }
+    return {
+      all: lifecycleScopedFlags.length,
+      on: pinnedEnvKeys.length > 1 ? on + mixed : on,
+      off,
+      mixed,
+    };
+  }, [lifecycleScopedFlags, pinnedEnvKeys]);
+
   const filteredFlags = useMemo(() => {
-    const q = deferredSearch.trim().toLowerCase();
-    return sourceFlags.filter((f) => {
-      if (statusFilter === 'temporary' && !f.temporary) return false;
+    const tokens = deferredSearch
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+
+    const matched = lifecycleScopedFlags.filter((f) => {
       if (tagFilter !== 'all' && !(f.tags || []).includes(tagFilter)) return false;
-      if (q) {
-        const match =
-          f.name.toLowerCase().includes(q) ||
-          f.key.toLowerCase().includes(q) ||
-          (f.description || '').toLowerCase().includes(q) ||
-          (f.tags || []).some((t) => t.toLowerCase().includes(q));
-        if (!match) return false;
+
+      const state = getFlagTargetingState(f, pinnedEnvKeys);
+      if (statusFilter !== 'archived' && targetingFilter !== 'all') {
+        if (targetingFilter === 'on' && state === 'off') return false;
+        if (targetingFilter === 'off' && state !== 'off') return false;
+        if (targetingFilter === 'mixed' && state !== 'mixed') return false;
+      }
+
+      if (tokens.length > 0) {
+        const maintainerObj = f._maintainer || f.maintainer;
+        const maintainerBlob = maintainerObj
+          ? `${maintainerObj.firstName || ''} ${maintainerObj.lastName || ''} ${maintainerObj.email || ''}`.toLowerCase()
+          : (f._maintainerTeam?.name || '').toLowerCase();
+        const tagsLower = (f.tags || []).map((t) => t.toLowerCase());
+        const nameLower = f.name.toLowerCase();
+        const keyLower = f.key.toLowerCase();
+        const descLower = (f.description || '').toLowerCase();
+
+        for (const token of tokens) {
+          if (token === 'status:on' || token === 'is:on') {
+            if (state === 'off') return false;
+          } else if (token === 'status:off' || token === 'is:off') {
+            if (state !== 'off') return false;
+          } else if (token === 'status:mixed' || token === 'is:mixed') {
+            if (state !== 'mixed') return false;
+          } else if (token === 'is:temporary' || token === 'is:temp') {
+            if (!f.temporary) return false;
+          } else if (token === 'is:permanent' || token === 'is:perm') {
+            if (f.temporary) return false;
+          } else if (token.startsWith('tag:')) {
+            const tv = token.slice(4);
+            if (tv && !tagsLower.some((t) => t.includes(tv))) return false;
+          } else if (token.startsWith('kind:')) {
+            const kv = token.slice(5);
+            if (kv && !f.kind.toLowerCase().includes(kv)) return false;
+          } else {
+            const hit =
+              nameLower.includes(token) ||
+              keyLower.includes(token) ||
+              descLower.includes(token) ||
+              maintainerBlob.includes(token) ||
+              tagsLower.some((t) => t.includes(token));
+            if (!hit) return false;
+          }
+        }
       }
       return true;
     });
-  }, [sourceFlags, statusFilter, tagFilter, deferredSearch]);
+
+    const sorted = [...matched];
+    if (sortBy === 'name-asc') {
+      sorted.sort((a, b) => a.name.localeCompare(b.name));
+    } else if (sortBy === 'name-desc') {
+      sorted.sort((a, b) => b.name.localeCompare(a.name));
+    } else if (sortBy === 'newest') {
+      sorted.sort((a, b) => (b.creationDate || 0) - (a.creationDate || 0));
+    } else if (sortBy === 'modified') {
+      sorted.sort(
+        (a, b) =>
+          getFlagLatestModified(b, pinnedEnvKeys) - getFlagLatestModified(a, pinnedEnvKeys)
+      );
+    }
+    return sorted;
+  }, [lifecycleScopedFlags, statusFilter, targetingFilter, tagFilter, deferredSearch, pinnedEnvKeys, sortBy]);
+
+  const hasActiveFilters = Boolean(
+    search.trim() ||
+      statusFilter !== 'active' ||
+      targetingFilter !== 'all' ||
+      tagFilter !== 'all'
+  );
+
+  const clearAllFilters = () => {
+    setSearch('');
+    setStatusFilter('active');
+    setTargetingFilter('all');
+    setTagFilter('all');
+    setSelectedKeys({});
+  };
 
   const visibleFlags = useMemo(
     () => filteredFlags.slice(0, visibleLimit),
@@ -849,78 +1050,177 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
         </div>
       )}
 
-      {/* Flags Header: Search, Status Filters, Pin Environment Menu & Create CTA */}
-      <div className="flex flex-col md:flex-row md:flex-wrap md:items-center md:justify-between gap-3">
-        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 flex-1 min-w-0">
-          <div className="relative flex-1 min-w-0 sm:min-w-[220px] md:max-w-md">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search flags by name, description or key"
-              className="w-full min-h-[42px] md:min-h-0 pl-9 pr-8 py-2 md:py-1.5 rounded-xl md:rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#405BFF]"
-            />
-            {search && (
-              <button
-                type="button"
-                onClick={() => setSearch('')}
-                aria-label="Clear search"
-                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
-            <div
-              className="inline-flex items-center p-0.5 rounded-xl md:rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 shrink-0"
-              role="group"
-              aria-label="Filter flags"
-            >
-              {(
-                [
-                  ['active', 'Active'],
-                  ['temporary', 'Temporary'],
-                  ['archived', 'Archived'],
-                ] as [StatusFilter, string][]
-              ).map(([val, label]) => (
+      {/* Flags Header: Robust Search, Status & Targeting Filters, Pin Environment Menu & Create CTA */}
+      <div className="space-y-2.5">
+        <div className="flex flex-col md:flex-row md:flex-wrap md:items-center md:justify-between gap-3">
+          <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 flex-1 min-w-0">
+            <div className="relative flex-1 min-w-0 sm:min-w-[240px] md:max-w-md">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                data-shortcut-search="primary"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search by name, key, tag, or status:on / status:off…"
+                aria-label="Search feature flags"
+                className="w-full min-h-[42px] md:min-h-0 pl-9 pr-9 py-2 md:py-1.5 rounded-xl md:rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#405BFF]"
+              />
+              {search ? (
                 <button
-                  key={val}
                   type="button"
-                  onClick={() => {
-                    setStatusFilter(val);
-                    setSelectedKeys({});
-                  }}
-                  className={`min-h-[34px] md:min-h-0 px-3 md:px-2.5 py-1 text-xs font-medium rounded-lg md:rounded-md transition-colors whitespace-nowrap ${
-                    statusFilter === val
-                      ? 'bg-white dark:bg-[#0D1117] text-slate-900 dark:text-white shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
+                  onClick={() => setSearch('')}
+                  aria-label="Clear search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                 >
-                  {label}
+                  <X className="w-3.5 h-3.5" />
                 </button>
-              ))}
+              ) : (
+                <kbd
+                  title="Press / to search flags"
+                  className="hidden sm:inline-flex items-center justify-center absolute right-2.5 top-1/2 -translate-y-1/2 px-1.5 py-0.5 text-[10px] font-mono text-slate-400 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded pointer-events-none"
+                >
+                  /
+                </kbd>
+              )}
             </div>
 
-            {allTags.length > 0 && (
-              <select
-                value={tagFilter}
-                onChange={(e) => setTagFilter(e.target.value)}
-                aria-label="Filter by tag"
-                className="min-h-[38px] md:min-h-0 px-2.5 py-1.5 rounded-xl md:rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-[#405BFF] shrink-0"
+            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+              {/* Current Targeting Status Filter (On / Off / Mixed) */}
+              {statusFilter !== 'archived' && (
+                <div
+                  className="inline-flex items-center p-0.5 rounded-xl md:rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 shrink-0"
+                  role="group"
+                  aria-label="Filter by current targeting status"
+                >
+                  {(
+                    [
+                      { val: 'all' as TargetingStateFilter, label: 'All', count: targetingCounts.all, dot: null },
+                      {
+                        val: 'on' as TargetingStateFilter,
+                        label: 'On',
+                        count: targetingCounts.on,
+                        dot: 'bg-[#058240]',
+                      },
+                      {
+                        val: 'off' as TargetingStateFilter,
+                        label: 'Off',
+                        count: targetingCounts.off,
+                        dot: 'bg-slate-400 dark:bg-slate-500',
+                      },
+                      ...(pinnedEnvKeys.length > 1 && targetingCounts.mixed > 0
+                        ? [
+                            {
+                              val: 'mixed' as TargetingStateFilter,
+                              label: 'Mixed',
+                              count: targetingCounts.mixed,
+                              dot: 'bg-amber-500',
+                            },
+                          ]
+                        : []),
+                    ]
+                  ).map((item) => (
+                    <button
+                      key={item.val}
+                      type="button"
+                      title={
+                        item.val === 'on'
+                          ? pinnedEnvKeys.length > 1
+                            ? 'Targeting On in at least one pinned environment'
+                            : `Targeting On in ${pinnedEnvironments[0]?.name || 'active environment'}`
+                          : item.val === 'off'
+                            ? pinnedEnvKeys.length > 1
+                              ? 'Targeting Off in all pinned environments'
+                              : `Targeting Off in ${pinnedEnvironments[0]?.name || 'active environment'}`
+                            : item.val === 'mixed'
+                              ? 'Targeting On in some pinned environments and Off in others'
+                              : 'All targeting statuses'
+                      }
+                      onClick={() => {
+                        setTargetingFilter(item.val);
+                        setSelectedKeys({});
+                      }}
+                      className={`min-h-[34px] md:min-h-0 px-2.5 py-1 text-xs font-medium rounded-lg md:rounded-md transition-colors whitespace-nowrap inline-flex items-center gap-1.5 ${
+                        targetingFilter === item.val
+                          ? 'bg-white dark:bg-[#0D1117] text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {item.dot && <span className={`w-1.5 h-1.5 rounded-full ${item.dot}`} />}
+                      <span>{item.label}</span>
+                      <span className="font-mono text-[10.5px] tabular-nums text-slate-400 dark:text-slate-500">
+                        {item.count}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Lifecycle Filter (Active / Temporary / Archived) */}
+              <div
+                className="inline-flex items-center p-0.5 rounded-xl md:rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 shrink-0"
+                role="group"
+                aria-label="Filter flags by lifecycle"
               >
-                <option value="all">All tags</option>
-                {allTags.map((t) => (
-                  <option key={t} value={t}>
-                    Tag: {t}
-                  </option>
+                {(
+                  [
+                    ['active', 'Active'],
+                    ['temporary', 'Temporary'],
+                    ['archived', 'Archived'],
+                  ] as [StatusFilter, string][]
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => {
+                      setStatusFilter(val);
+                      if (val === 'archived') setTargetingFilter('all');
+                      setSelectedKeys({});
+                    }}
+                    className={`min-h-[34px] md:min-h-0 px-3 md:px-2.5 py-1 text-xs font-medium rounded-lg md:rounded-md transition-colors whitespace-nowrap ${
+                      statusFilter === val
+                        ? 'bg-white dark:bg-[#0D1117] text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
                 ))}
-              </select>
-            )}
+              </div>
+
+              {allTags.length > 0 && (
+                <select
+                  value={tagFilter}
+                  onChange={(e) => setTagFilter(e.target.value)}
+                  aria-label="Filter by tag"
+                  className="min-h-[38px] md:min-h-0 px-2.5 py-1.5 rounded-xl md:rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-[#405BFF] shrink-0"
+                >
+                  <option value="all">All tags</option>
+                  {allTags.map((t) => (
+                    <option key={t} value={t}>
+                      Tag: {t}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <div className="relative inline-flex items-center shrink-0">
+                <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as FlagSortOrder)}
+                  aria-label="Sort flags"
+                  className="appearance-none min-h-[38px] md:min-h-0 pl-7 pr-7 py-1.5 rounded-xl md:rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-[#405BFF]"
+                >
+                  <option value="name-asc">Name A–Z</option>
+                  <option value="name-desc">Name Z–A</option>
+                  <option value="modified">Recently modified</option>
+                  <option value="newest">Newest created</option>
+                </select>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2 pointer-events-none" />
+              </div>
+            </div>
           </div>
-        </div>
 
         <div className="flex items-center justify-between md:justify-end gap-2 shrink-0">
           {/* Dedicated "Pin Environment" Menu Trigger in Flags List View Header */}
@@ -1005,6 +1305,87 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
             </button>
           </div>
         </div>
+        </div>
+
+        {/* Active Filter Summary & Result Counter */}
+        {!isTableLoading && hasActiveFilters && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl md:rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono tabular-nums text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                Showing {filteredFlags.length} of {sourceFlags.length} flag
+                {sourceFlags.length === 1 ? '' : 's'}
+              </span>
+
+              {search.trim() && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-[11px]">
+                  Search: <strong className="font-mono">{search.trim()}</strong>
+                  <button
+                    type="button"
+                    onClick={() => setSearch('')}
+                    aria-label="Remove search filter"
+                    className="text-slate-400 hover:text-slate-800 dark:hover:text-white"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
+              {targetingFilter !== 'all' && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-[11px]">
+                  Status:{' '}
+                  <strong className="capitalize">
+                    {targetingFilter}
+                  </strong>
+                  <button
+                    type="button"
+                    onClick={() => setTargetingFilter('all')}
+                    aria-label="Remove status filter"
+                    className="text-slate-400 hover:text-slate-800 dark:hover:text-white"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
+              {statusFilter !== 'active' && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-[11px]">
+                  Lifecycle: <strong className="capitalize">{statusFilter}</strong>
+                  <button
+                    type="button"
+                    onClick={() => setStatusFilter('active')}
+                    aria-label="Reset lifecycle filter"
+                    className="text-slate-400 hover:text-slate-800 dark:hover:text-white"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
+              {tagFilter !== 'all' && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-mono text-[11px]">
+                  tag:{tagFilter}
+                  <button
+                    type="button"
+                    onClick={() => setTagFilter('all')}
+                    aria-label="Remove tag filter"
+                    className="text-slate-400 hover:text-slate-800 dark:hover:text-white"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={clearAllFilters}
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#405BFF] dark:text-[#8CA0FF] hover:underline shrink-0"
+            >
+              <RotateCcw className="w-3 h-3" />
+              Clear all filters
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Error Banner */}
@@ -1061,14 +1442,10 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
               : 'Try adjusting your search query or filter settings.'}
           </p>
           <div className="mt-5 flex items-center justify-center gap-2.5 flex-wrap">
-            {(sourceFlags.length > 0 || statusFilter !== 'active') && (
+            {(sourceFlags.length > 0 || hasActiveFilters) && (
               <button
                 type="button"
-                onClick={() => {
-                  setSearch('');
-                  setStatusFilter('active');
-                  setTagFilter('all');
-                }}
+                onClick={clearAllFilters}
                 className="min-h-[42px] md:min-h-0 px-4 py-2 rounded-xl md:rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
               >
                 {statusFilter === 'archived' ? 'Back to active flags' : 'Clear filters'}
@@ -1107,6 +1484,8 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
                 copiedKey={copiedKey}
                 selected={Boolean(selectedKeys[flag.key])}
                 isMenuOpen={openMenuFlagKey === flag.key}
+                activityCounts={flagActivityMap[flag.key]}
+                activityLoading={activityLoading}
                 handlers={rowHandlers}
               />
             ))}
@@ -1179,6 +1558,13 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
                       );
                     })}
 
+                    <th
+                      className="py-3 px-4 min-w-[144px] whitespace-nowrap"
+                      title="Frequency of flag changes over the last 30 days"
+                    >
+                      30d activity
+                    </th>
+
                     <th className="py-2.5 px-3 w-12 text-center border-l border-slate-200/80 dark:border-slate-800">
                       <button
                         ref={tablePinTriggerRef}
@@ -1213,6 +1599,8 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
                       copiedKey={copiedKey}
                       selected={Boolean(selectedKeys[flag.key])}
                       isMenuOpen={openMenuFlagKey === flag.key}
+                      activityCounts={flagActivityMap[flag.key]}
+                      activityLoading={activityLoading}
                       handlers={rowHandlers}
                     />
                   ))}

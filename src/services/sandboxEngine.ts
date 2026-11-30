@@ -1035,10 +1035,14 @@ export class SandboxEngine {
     scope?: 'environment' | 'project' | 'all';
     limit?: number;
     before?: number;
+    after?: number;
   }): AuditLogEntry[] {
     let items = [...this.auditLogs];
     if (params?.before !== undefined) {
       items = items.filter((a) => a.date < params.before!);
+    }
+    if (params?.after !== undefined) {
+      items = items.filter((a) => a.date >= params.after!);
     }
     if (params?.kind && params.kind !== 'all') {
       items = items.filter((a) => a.kind === params.kind);
@@ -1075,13 +1079,19 @@ export class SandboxEngine {
     }
     if (params?.q) {
       const q = params.q.toLowerCase();
-      items = items.filter(
-        (a) =>
+      items = items.filter((a) => {
+        const actorName = `${a.member?.firstName || ''} ${a.member?.lastName || ''}`.trim().toLowerCase();
+        const resources = (a.target?.resources || []).join(' ').toLowerCase();
+        return (
           a.name.toLowerCase().includes(q) ||
           a.shortDescription.toLowerCase().includes(q) ||
+          (a.description || '').toLowerCase().includes(q) ||
           (a.comment || '').toLowerCase().includes(q) ||
-          (a.member?.email || '').toLowerCase().includes(q)
-      );
+          (a.member?.email || '').toLowerCase().includes(q) ||
+          actorName.includes(q) ||
+          resources.includes(q)
+        );
+      });
     }
     return structuredClone(items.slice(0, params?.limit ?? 20));
   }

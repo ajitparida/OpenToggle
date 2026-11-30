@@ -689,6 +689,16 @@ export class LaunchDarklyClient {
     return collected;
   }
 
+  private normalizeFlag(flag: FeatureFlag): FeatureFlag {
+    return {
+      ...flag,
+      tags: Array.isArray(flag.tags) ? flag.tags : [],
+      variations: Array.isArray(flag.variations) ? flag.variations : [],
+      maintainer: flag._maintainer || flag.maintainer,
+      environments: flag.environments || {},
+    };
+  }
+
   async getFlag(projectKey: string, flagKey: string): Promise<FeatureFlag> {
     if (this.config.mode === 'sandbox') {
       return sandboxEngine.getFlag(projectKey, flagKey);
@@ -696,23 +706,18 @@ export class LaunchDarklyClient {
     const flag = await this.liveFetch<FeatureFlag>(
       `/flags/${encodeURIComponent(projectKey)}/${encodeURIComponent(flagKey)}`
     );
-    return {
-      ...flag,
-      tags: flag.tags || [],
-      variations: flag.variations || [],
-      maintainer: flag._maintainer || flag.maintainer,
-      environments: flag.environments || {},
-    };
+    return this.normalizeFlag(flag);
   }
 
   async createFlag(projectKey: string, input: CreateFlagInput): Promise<FeatureFlag> {
     if (this.config.mode === 'sandbox') {
       return sandboxEngine.createFlag(projectKey, input);
     }
-    return this.liveFetch<FeatureFlag>(`/flags/${encodeURIComponent(projectKey)}`, {
+    const created = await this.liveFetch<FeatureFlag>(`/flags/${encodeURIComponent(projectKey)}`, {
       method: 'POST',
       body: input,
     });
+    return this.normalizeFlag(created);
   }
 
   async semanticPatchFlag(
@@ -733,7 +738,7 @@ export class LaunchDarklyClient {
     if (environmentKey) payload.environmentKey = environmentKey;
     if (comment && comment.trim()) payload.comment = comment.trim();
 
-    return this.liveFetch<FeatureFlag>(
+    const updated = await this.liveFetch<FeatureFlag>(
       `/flags/${encodeURIComponent(projectKey)}/${encodeURIComponent(flagKey)}`,
       {
         method: 'PATCH',
@@ -741,6 +746,7 @@ export class LaunchDarklyClient {
         body: payload,
       }
     );
+    return this.normalizeFlag(updated);
   }
 
   async jsonPatchFlag(
@@ -752,7 +758,7 @@ export class LaunchDarklyClient {
     if (this.config.mode === 'sandbox') {
       return sandboxEngine.jsonPatchFlag(projectKey, flagKey, patch, comment);
     }
-    return this.liveFetch<FeatureFlag>(
+    const updated = await this.liveFetch<FeatureFlag>(
       `/flags/${encodeURIComponent(projectKey)}/${encodeURIComponent(flagKey)}`,
       {
         method: 'PATCH',
@@ -760,6 +766,7 @@ export class LaunchDarklyClient {
         body: { comment: comment || '', patch },
       }
     );
+    return this.normalizeFlag(updated);
   }
 
   async deleteFlag(projectKey: string, flagKey: string): Promise<void> {
@@ -976,6 +983,7 @@ export class LaunchDarklyClient {
     scope?: 'environment' | 'project' | 'all';
     limit?: number;
     before?: number;
+    after?: number;
   }): Promise<AuditLogEntry[]> {
     const rawLimit = params?.limit ?? 20;
     const safeLimit = Number.isFinite(rawLimit)
@@ -989,6 +997,7 @@ export class LaunchDarklyClient {
     qs.set('limit', String(safeLimit));
     if (params?.q?.trim()) qs.set('q', params.q.trim());
     if (params?.before !== undefined) qs.set('before', String(params.before));
+    if (params?.after !== undefined) qs.set('after', String(params.after));
 
     const scope = params?.scope ?? (params?.projectKey ? 'environment' : 'all');
     const proj = params?.projectKey?.trim();
@@ -1087,6 +1096,82 @@ export class LaunchDarklyClient {
       items = items.filter((i) => i.kind === kind);
     }
     return items;
+  }
+
+  /**
+   * Aggregates project-scoped flag change frequencies into daily buckets
+   * over the last `days` calendar days (index 0 = oldest day, index days-1 = today).
+   */
+  async getProjectFlagActivity(
+    projectKey: string,
+    days = 30
+  ): Promise<Record<string, number[]>> {
+    const safeDays = Math.max(1, Math.min(90, Math.trunc(days)));
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const now = new Date();
+    const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const windowStart = todayMidnight - (safeDays - 1) * DAY_MS;
+
+    let entries: AuditLogEntry[] = [];
+
+    if (this.config.mode === 'sandbox') {
+      entries = sandboxEngine.getAuditLogs({
+        kind: 'flag',
+        scope: 'project',
+        projectKey,
+        after: windowStart,
+        limit: 1000,
+      });
+    } else {
+      const MAX_PAGES = 5;
+      const PAGE_SIZE = 20;
+      let before: number | undefined;
+      try {
+        for (let page = 0; page < MAX_PAGES; page += 1) {
+          const batch = await this.listAuditLogs({
+            kind: 'flag',
+            scope: 'project',
+            projectKey,
+            after: windowStart,
+            before,
+            limit: PAGE_SIZE,
+          });
+          if (batch.length === 0) break;
+          entries.push(...batch);
+          const oldest = batch[batch.length - 1]?.date;
+          if (batch.length < PAGE_SIZE || !oldest || oldest <= windowStart) {
+            break;
+          }
+          before = oldest;
+        }
+      } catch {
+        // Gracefully degrade if token lacks auditlog scope or request fails
+        return {};
+      }
+    }
+
+    const byFlag: Record<string, number[]> = {};
+    for (const entry of entries) {
+      if (typeof entry.date !== 'number' || entry.date < windowStart) continue;
+      const d = new Date(entry.date);
+      const entryMidnight = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+      const bucketIdx = Math.round((entryMidnight - windowStart) / DAY_MS);
+      if (bucketIdx < 0 || bucketIdx >= safeDays) continue;
+
+      const flagKeys = new Set<string>();
+      for (const res of entry.target?.resources || []) {
+        const match = res.match(/(?:^|:)flag\/([^:;]+)/);
+        if (match?.[1]) flagKeys.add(match[1]);
+      }
+      for (const flagKey of flagKeys) {
+        if (!byFlag[flagKey]) {
+          byFlag[flagKey] = new Array<number>(safeDays).fill(0);
+        }
+        byFlag[flagKey][bucketIdx] += 1;
+      }
+    }
+
+    return byFlag;
   }
 
   async getAuditLogEntry(id: string): Promise<AuditLogEntry | undefined> {

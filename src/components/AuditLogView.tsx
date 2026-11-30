@@ -4,15 +4,18 @@ import {
   Check,
   ChevronDown,
   ClipboardCopy,
+  Flag,
   History,
   Link2,
+  Mail,
   Maximize2,
   Minimize2,
   RefreshCw,
+  RotateCcw,
   Search,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { AuditLogEntry, FeatureFlag } from '../types/launchdarkly';
 import {
@@ -96,7 +99,13 @@ export function AuditLogView({
   const [actionFilter, setActionFilter] = useState<ActionFilter>('all');
   const [memberFilter, setMemberFilter] = useState<string>('all');
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [flagKeyQuery, setFlagKeyQuery] = useState(initialFlagKey ?? '');
+  const [emailQuery, setEmailQuery] = useState('');
   const [pageSize, setPageSize] = useState<number>(MAX_AUDIT_LIMIT);
+
+  const flagDatalistId = useId();
+  const emailDatalistId = useId();
 
   const [projectFlags, setProjectFlags] = useState<FeatureFlag[]>([]);
   const [entries, setEntries] = useState<AuditLogEntry[]>([]);
@@ -111,14 +120,22 @@ export function AuditLogView({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const loadSeqRef = useRef(0);
 
-  // Sync defaults when switching active project/env in full-page mode
+  // Debounce server-side query text so typing doesn't trigger an API call per keystroke
   useEffect(() => {
-    if (!drawerMode) {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  // Sync defaults when switching active project/env in full-page mode (unless locked to initialFlagKey)
+  useEffect(() => {
+    if (!drawerMode && !initialFlagKey) {
       if (activeProjectKey) setSelectedProjectKey(activeProjectKey);
       if (activeEnvKey) setSelectedEnvKey(activeEnvKey);
       setSelectedFlagKey('all');
     }
-  }, [drawerMode, activeProjectKey, activeEnvKey]);
+  }, [drawerMode, initialFlagKey, activeProjectKey, activeEnvKey]);
 
   const currentProjectObj = useMemo(
     () => projects.find((p) => p.key === selectedProjectKey) || null,
@@ -155,6 +172,16 @@ export function AuditLogView({
     return 'project';
   }, [selectedProjectKey, selectedEnvKey]);
 
+  // Only forward plain-text search (not structured prefixes) to the server API
+  const serverQueryParam = useMemo(() => {
+    const cleaned = debouncedSearch
+      .split(/\s+/)
+      .filter((t) => t && !/^(flag|email|user):/i.test(t))
+      .join(' ')
+      .trim();
+    return cleaned || undefined;
+  }, [debouncedSearch]);
+
   const loadLogs = useCallback(async () => {
     if (effectiveScope !== 'all' && (!selectedProjectKey || selectedProjectKey === 'all')) return;
     const seq = ++loadSeqRef.current;
@@ -163,7 +190,7 @@ export function AuditLogView({
     const limit = clampAuditLimit(pageSize);
     try {
       const list = await client.listAuditLogs({
-        q: search.trim() || undefined,
+        q: serverQueryParam,
         kind: resourceFilter,
         projectKey: selectedProjectKey !== 'all' ? selectedProjectKey : undefined,
         environmentKey: selectedEnvKey !== 'all' ? selectedEnvKey : undefined,
@@ -184,7 +211,7 @@ export function AuditLogView({
     }
   }, [
     client,
-    search,
+    serverQueryParam,
     resourceFilter,
     selectedProjectKey,
     selectedEnvKey,
@@ -200,7 +227,7 @@ export function AuditLogView({
     setLoadingMore(true);
     try {
       const older = await client.listAuditLogs({
-        q: search.trim() || undefined,
+        q: serverQueryParam,
         kind: resourceFilter,
         projectKey: selectedProjectKey !== 'all' ? selectedProjectKey : undefined,
         environmentKey: selectedEnvKey !== 'all' ? selectedEnvKey : undefined,
@@ -236,29 +263,124 @@ export function AuditLogView({
     return Array.from(map.entries());
   }, [entries]);
 
+  const suggestedFlagKeys = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of projectFlags) {
+      if (f.key) set.add(f.key);
+    }
+    for (const e of entries) {
+      const parsed = parseResourceSpecifier(e.target?.resources);
+      if (parsed.flagKey) set.add(parsed.flagKey);
+    }
+    return Array.from(set).sort();
+  }, [projectFlags, entries]);
+
   const filteredEntries = useMemo(() => {
+    const trimmedFlagQuery = flagKeyQuery.trim().toLowerCase();
+    const trimmedEmailQuery = emailQuery.trim().toLowerCase();
+    const searchTokens = search
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+
     return entries.filter((entry) => {
-      if (memberFilter !== 'all') {
-        if ((entry.member?.email || '') !== memberFilter) return false;
+      const parsed = parseResourceSpecifier(entry.target?.resources);
+      const entryFlagKey = (parsed.flagKey || '').toLowerCase();
+      const entryEmail = (entry.member?.email || '').toLowerCase();
+      const entryActorName = `${entry.member?.firstName || ''} ${entry.member?.lastName || ''}`
+        .trim()
+        .toLowerCase();
+      const entryResources = (entry.target?.resources || []).join(' ').toLowerCase();
+      const entryName = (entry.name || '').toLowerCase();
+      const entryTextBlob = `${entry.titleVerb || ''} ${entry.shortDescription || ''} ${entry.description || ''} ${entry.comment || ''}`.toLowerCase();
+
+      if (memberFilter !== 'all' && (entry.member?.email || '') !== memberFilter) {
+        return false;
       }
+
+      if (trimmedFlagQuery) {
+        const matchesFlag =
+          entryFlagKey.includes(trimmedFlagQuery) ||
+          entryResources.includes(`flag/${trimmedFlagQuery}`) ||
+          (entry.kind === 'flag' && entryName.includes(trimmedFlagQuery));
+        if (!matchesFlag) return false;
+      }
+
+      if (trimmedEmailQuery) {
+        const matchesEmail =
+          entryEmail.includes(trimmedEmailQuery) || entryActorName.includes(trimmedEmailQuery);
+        if (!matchesEmail) return false;
+      }
+
+      if (searchTokens.length > 0) {
+        for (const token of searchTokens) {
+          if (token.startsWith('flag:')) {
+            const val = token.slice(5);
+            if (
+              val &&
+              !entryFlagKey.includes(val) &&
+              !entryResources.includes(val) &&
+              !(entry.kind === 'flag' && entryName.includes(val))
+            ) {
+              return false;
+            }
+          } else if (token.startsWith('email:') || token.startsWith('user:')) {
+            const val = token.slice(token.indexOf(':') + 1);
+            if (val && !entryEmail.includes(val) && !entryActorName.includes(val)) {
+              return false;
+            }
+          } else {
+            const matchesAny =
+              entryFlagKey.includes(token) ||
+              entryEmail.includes(token) ||
+              entryActorName.includes(token) ||
+              entryName.includes(token) ||
+              entryResources.includes(token) ||
+              entryTextBlob.includes(token);
+            if (!matchesAny) return false;
+          }
+        }
+      }
+
       if (actionFilter !== 'all') {
-        const blob = `${entry.titleVerb || ''} ${entry.shortDescription || ''} ${entry.description || ''}`.toLowerCase();
-        if (actionFilter === 'toggled' && !/(turned on|turned off|turn flag|toggle)/.test(blob)) {
+        if (actionFilter === 'toggled' && !/(turned on|turned off|turn flag|toggle)/.test(entryTextBlob)) {
           return false;
         }
-        if (actionFilter === 'targeting' && !/(target|rule|fallthrough|rollout|variation|prerequisite|segment)/.test(blob)) {
+        if (actionFilter === 'targeting' && !/(target|rule|fallthrough|rollout|variation|prerequisite|segment)/.test(entryTextBlob)) {
           return false;
         }
-        if (actionFilter === 'created' && !/(created|added)/.test(blob)) {
+        if (actionFilter === 'created' && !/(created|added)/.test(entryTextBlob)) {
           return false;
         }
-        if (actionFilter === 'deleted' && !/(deleted|removed|archived)/.test(blob)) {
+        if (actionFilter === 'deleted' && !/(deleted|removed|archived)/.test(entryTextBlob)) {
           return false;
         }
       }
       return true;
     });
-  }, [entries, memberFilter, actionFilter]);
+  }, [entries, memberFilter, actionFilter, flagKeyQuery, emailQuery, search]);
+
+  const hasActiveFilters = Boolean(
+    search.trim() ||
+      flagKeyQuery.trim() ||
+      emailQuery.trim() ||
+      memberFilter !== 'all' ||
+      actionFilter !== 'all' ||
+      (!initialFlagKey && selectedFlagKey !== 'all') ||
+      (!initialResource && resourceFilter !== 'all')
+  );
+
+  const resetAllFilters = () => {
+    setSearch('');
+    setDebouncedSearch('');
+    setFlagKeyQuery(initialFlagKey ?? '');
+    setEmailQuery('');
+    setMemberFilter('all');
+    setActionFilter('all');
+    if (!initialFlagKey) setSelectedFlagKey('all');
+    if (!initialResource) setResourceFilter('all');
+  };
 
   // Group entries by date heading (e.g. "Nov 28, 2026")
   const groupedByDate = useMemo(() => {
@@ -520,64 +642,215 @@ export function AuditLogView({
           </div>
         </section>
 
-        {/* Secondary Toolbar Row matching Screenshot 2 */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="relative flex-1 min-w-[200px] max-w-xs">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search changes"
-              className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#405BFF]"
-            />
-          </div>
+        {/* Search & Filter Bar (Flag Key, User Email, Free-text Search & View Controls) */}
+        <section
+          aria-label="Search and filter change history"
+          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3.5 space-y-3"
+        >
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
+            {/* General Search */}
+            <div className="relative md:col-span-5">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                data-shortcut-search={drawerMode ? undefined : 'primary'}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search changes, comments, flag:key, email:user…"
+                aria-label="Search changes"
+                className="w-full pl-9 pr-9 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#405BFF]"
+              />
+              {search ? (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  aria-label="Clear search query"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              ) : !drawerMode ? (
+                <kbd
+                  title="Press / to search changes"
+                  className="hidden sm:inline-flex items-center justify-center absolute right-2.5 top-1/2 -translate-y-1/2 px-1.5 py-0.5 text-[10px] font-mono text-slate-400 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded pointer-events-none"
+                >
+                  /
+                </kbd>
+              ) : null}
+            </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={toggleExpandAll}
-              disabled={filteredEntries.length === 0}
-              className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
-            >
-              {allExpanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-              <span>{allExpanded ? 'Collapse all' : 'Expand all details'}</span>
-            </button>
+            {/* Quick Flag Key Filter */}
+            <div className="relative md:col-span-3">
+              <Flag className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                list={flagDatalistId}
+                value={flagKeyQuery}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setFlagKeyQuery(val);
+                  const exactMatch = projectFlags.find(
+                    (f) => f.key.toLowerCase() === val.trim().toLowerCase()
+                  );
+                  if (exactMatch) {
+                    setSelectedFlagKey(exactMatch.key);
+                  } else if (!val.trim() && !initialFlagKey) {
+                    setSelectedFlagKey('all');
+                  }
+                }}
+                placeholder="Filter by flag key…"
+                aria-label="Filter by flag key"
+                className="w-full pl-8 pr-7 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] font-mono text-xs text-slate-900 dark:text-white placeholder:font-sans placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#405BFF]"
+              />
+              <datalist id={flagDatalistId}>
+                {suggestedFlagKeys.map((key) => (
+                  <option key={key} value={key} />
+                ))}
+              </datalist>
+              {flagKeyQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFlagKeyQuery('');
+                    if (!initialFlagKey) setSelectedFlagKey('all');
+                  }}
+                  aria-label="Clear flag key filter"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
 
-            <div className="relative inline-flex items-center">
-              <span className="pointer-events-none absolute left-3 text-xs text-slate-500 dark:text-slate-400">
-                Member:
-              </span>
-              <select
-                aria-label="Filter by member"
-                value={memberFilter}
-                onChange={(e) => setMemberFilter(e.target.value)}
-                className="appearance-none pl-[62px] pr-7 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-[#405BFF] max-w-[180px]"
-              >
-                <option value="all">All</option>
+            {/* Quick User Email Filter */}
+            <div className="relative md:col-span-4">
+              <Mail className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                list={emailDatalistId}
+                value={emailQuery}
+                onChange={(e) => setEmailQuery(e.target.value)}
+                placeholder="Filter by user email…"
+                aria-label="Filter by user email"
+                className="w-full pl-8 pr-7 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#405BFF]"
+              />
+              <datalist id={emailDatalistId}>
                 {members.map(([email, name]) => (
                   <option key={email} value={email}>
                     {name}
                   </option>
                 ))}
-              </select>
-              <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2 pointer-events-none" />
-            </div>
-
-            <div className="relative inline-flex items-center">
-              <select
-                aria-label="Entries per page"
-                value={pageSize}
-                onChange={(e) => setPageSize(clampAuditLimit(Number(e.target.value)))}
-                className="appearance-none pl-3 pr-8 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-[#405BFF]"
-              >
-                <option value={20}>Most recent (20)</option>
-                <option value={10}>Most recent (10)</option>
-              </select>
-              <Calendar className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 pointer-events-none" />
+              </datalist>
+              {emailQuery && (
+                <button
+                  type="button"
+                  onClick={() => setEmailQuery('')}
+                  aria-label="Clear user email filter"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           </div>
-        </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1 border-t border-slate-100 dark:border-slate-800/80">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <span className="font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-300">
+                {loading
+                  ? 'Loading changes…'
+                  : `Showing ${filteredEntries.length} of ${entries.length} change${entries.length === 1 ? '' : 's'}`}
+              </span>
+
+              {flagKeyQuery.trim() && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#405BFF]/10 text-[#405BFF] dark:bg-[#405BFF]/20 dark:text-[#8CA0FF] font-mono text-[11px]">
+                  flag:{flagKeyQuery.trim()}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFlagKeyQuery('');
+                      if (!initialFlagKey) setSelectedFlagKey('all');
+                    }}
+                    aria-label="Remove flag key filter"
+                    className="hover:text-slate-900 dark:hover:text-white"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
+              {emailQuery.trim() && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-mono text-[11px]">
+                  email:{emailQuery.trim()}
+                  <button
+                    type="button"
+                    onClick={() => setEmailQuery('')}
+                    aria-label="Remove email filter"
+                    className="hover:text-slate-900 dark:hover:text-white"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Reset filters
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={toggleExpandAll}
+                disabled={filteredEntries.length === 0}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              >
+                {allExpanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                <span>{allExpanded ? 'Collapse all' : 'Expand all details'}</span>
+              </button>
+
+              <div className="relative inline-flex items-center">
+                <span className="pointer-events-none absolute left-3 text-xs text-slate-500 dark:text-slate-400">
+                  Member:
+                </span>
+                <select
+                  aria-label="Filter by member"
+                  value={memberFilter}
+                  onChange={(e) => setMemberFilter(e.target.value)}
+                  className="appearance-none pl-[62px] pr-7 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-[#405BFF] max-w-[210px]"
+                >
+                  <option value="all">All</option>
+                  {members.map(([email, name]) => (
+                    <option key={email} value={email}>
+                      {name !== email ? `${name} (${email})` : email}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2 pointer-events-none" />
+              </div>
+
+              <div className="relative inline-flex items-center">
+                <select
+                  aria-label="Entries per page"
+                  value={pageSize}
+                  onChange={(e) => setPageSize(clampAuditLimit(Number(e.target.value)))}
+                  className="appearance-none pl-3 pr-8 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-[#405BFF]"
+                >
+                  <option value={20}>Most recent (20)</option>
+                  <option value={10}>Most recent (10)</option>
+                </select>
+                <Calendar className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 pointer-events-none" />
+              </div>
+            </div>
+          </div>
+        </section>
 
         {/* Error State */}
         {error && (
@@ -620,8 +893,18 @@ export function AuditLogView({
               No changes found
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-md mx-auto">
-              Try broadening your resource, project, or environment filters, or make a change to a flag to see it recorded here.
+              Try broadening your flag key, user email, resource, or environment filters, or make a change to a flag to see it recorded here.
             </p>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={resetAllFilters}
+                className="mt-4 px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reset filters
+              </button>
+            )}
           </div>
         ) : (
           <div className="space-y-6">
@@ -714,14 +997,40 @@ export function AuditLogView({
                                 </div>
                               )}
 
-                              {/* Timestamp · View details · Copy link */}
-                              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 pt-0.5">
+                              {/* Timestamp · Flag key · Email · View details · Copy link */}
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400 pt-0.5">
                                 <span
                                   className="font-mono tabular-nums"
                                   title={formatExactTimestamp(entry.date)}
                                 >
                                   {formatTimeOfDay(entry.date)}
                                 </span>
+                                {entry.member?.email && (
+                                  <>
+                                    <span aria-hidden="true">•</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEmailQuery(entry.member!.email)}
+                                      title="Filter by this user email"
+                                      className="font-mono text-[11px] text-slate-500 dark:text-slate-400 hover:text-[#3B5BDB] dark:hover:text-[#7B91FF] transition-colors"
+                                    >
+                                      {entry.member.email}
+                                    </button>
+                                  </>
+                                )}
+                                {parsed.flagKey && (
+                                  <>
+                                    <span aria-hidden="true">•</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setFlagKeyQuery(parsed.flagKey!)}
+                                      title="Filter by this flag key"
+                                      className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:text-[#3B5BDB] dark:hover:text-[#7B91FF] transition-colors"
+                                    >
+                                      {parsed.flagKey}
+                                    </button>
+                                  </>
+                                )}
                                 <span aria-hidden="true">•</span>
                                 <button
                                   type="button"
@@ -833,6 +1142,18 @@ export function ChangeHistoryDrawer({
   envKey,
   flagKey,
 }: ChangeHistoryDrawerProps) {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   return (

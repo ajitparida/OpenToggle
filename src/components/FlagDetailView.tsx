@@ -85,6 +85,7 @@ export function FlagDetailView() {
     client,
     activeProject,
     activeProjectKey,
+    projectsLoading,
     activeEnvKey,
     pinnedEnvKeys,
     selectedFlagKey,
@@ -126,12 +127,28 @@ export function FlagDetailView() {
         setMoreMenuOpen(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMoreMenuOpen(false);
+        setMobileInspectorOpen(false);
+      }
+    };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   const loadFlag = useCallback(async () => {
-    if (!activeProjectKey || !selectedFlagKey) return;
+    if (!activeProjectKey || !selectedFlagKey) {
+      if (!projectsLoading) {
+        setFlag(null);
+        setLoading(false);
+      }
+      return;
+    }
     const reqSeq = ++loadSeqRef.current;
     const detailCacheKey = buildFlagDetailCacheKey(mode, region, activeProjectKey, selectedFlagKey);
     const pinnedListCacheKey = buildFlagsCacheKey(
@@ -174,19 +191,21 @@ export function FlagDetailView() {
         queryCache.fetchDeduped(detailCacheKey, () =>
           client.getFlag(activeProjectKey, selectedFlagKey)
         ),
-        cachedList
+        (cachedList
           ? Promise.resolve(cachedList.data)
           : queryCache.fetchDeduped(singleEnvCacheKey, () =>
               client.listFlags(activeProjectKey, singleEnv || undefined, {
                 archived: false,
                 summary: true,
               })
-            ),
+            )
+        ).catch(() => []),
       ]);
       if (reqSeq !== loadSeqRef.current) return;
       setFlag(detail);
       setAllFlags(list);
       setDescInput(detail.description || '');
+      setError(null);
     } catch (err) {
       if (reqSeq !== loadSeqRef.current) return;
       if (!cachedDetail) {
@@ -197,7 +216,7 @@ export function FlagDetailView() {
         setLoading(false);
       }
     }
-  }, [client, mode, region, activeProjectKey, selectedFlagKey, pinnedEnvKeys, activeEnvKey]);
+  }, [client, mode, region, activeProjectKey, projectsLoading, selectedFlagKey, pinnedEnvKeys, activeEnvKey]);
 
   useEffect(() => {
     void loadFlag();
@@ -419,7 +438,7 @@ export function FlagDetailView() {
   const permanentEnabled = !flag.temporary;
 
   return (
-    <div className="flex-1 flex min-w-0 min-h-screen bg-white dark:bg-[#0D1117]">
+    <div className="flex-1 flex min-w-0 min-h-0 bg-white dark:bg-[#0D1117]">
       {/* Center Primary Canvas */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Top Breadcrumb + Underline Tabs */}
@@ -489,7 +508,7 @@ export function FlagDetailView() {
             {(
               [
                 ['targeting', 'Targeting'],
-                ['variations', `Variations (${flag.variations.length})`],
+                ['variations', `Variations (${(flag.variations || []).length})`],
                 ['settings', 'Settings'],
                 ['history', 'Change history'],
               ] as [FlagTab, string][]
@@ -552,9 +571,9 @@ export function FlagDetailView() {
         </div>
       </div>
 
-      {/* Right-Hand Collapsible Inspector Sidebar matching Screenshot 3 */}
+      {/* Right-Hand Collapsible Inspector Sidebar */}
       {inspectorOpen && (
-        <aside className="w-[280px] shrink-0 border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1117] hidden lg:flex flex-col h-screen sticky top-0">
+        <aside className="w-[280px] shrink-0 border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1117] hidden lg:flex flex-col h-[calc(100vh-48px)] sticky top-[48px]">
           {/* Top Utility Icon Strip */}
           <div className="h-12 px-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-slate-500 dark:text-slate-400">
             <button
@@ -761,7 +780,7 @@ export function FlagDetailView() {
 
               {(flag.tags || []).length > 0 ? (
                 <div className="flex flex-wrap gap-1.5">
-                  {flag.tags.map((tag) => (
+                  {(flag.tags || []).map((tag) => (
                     <span
                       key={tag}
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-mono text-[11px]"

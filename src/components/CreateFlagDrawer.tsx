@@ -1,5 +1,5 @@
 import { Plus, Trash2, X } from 'lucide-react';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { VariationValue } from '../types/launchdarkly';
 import { slugifyKey } from '../utils/formatters';
@@ -38,6 +38,18 @@ export function CreateFlagDrawer({ open, onClose }: CreateFlagDrawerProps) {
   const [usingMobileKey, setUsingMobileKey] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open, submitting, onClose]);
 
   if (!open) return null;
 
