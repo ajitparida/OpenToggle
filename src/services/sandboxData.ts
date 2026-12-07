@@ -959,11 +959,101 @@ export function createInitialSandboxData(): {
       titleVerb: 'updated targeting for',
       shortDescription: 'Updated US Enterprise rollout from 20% to 35% in Production',
       description: 'Modified rule "Gradual 35% rollout for US Enterprise customers" in Production environment.',
-      comment: 'Error rate and checkout latency remained within SLO after 24h at 20%. Expanding to 35%.',
+      comment: 'SLO checks (error rate & checkout latency) passed after 24h at 20%. Expanding rollout to 35%.',
       member: defaultMaintainer,
       target: {
         name: 'Checkout v2 Express Flow',
         resources: ['proj/default:env/production:flag/checkout-v2-express'],
+      },
+      previousVersion: {
+        key: 'checkout-v2-express',
+        name: 'Checkout v2 Express Flow',
+        kind: 'boolean',
+        temporary: true,
+        archived: false,
+        tags: ['checkout', 'payments', 'q4-release'],
+        variations: [
+          { _id: 'var_chk_true', value: true, name: 'Checkout v2' },
+          { _id: 'var_chk_false', value: false, name: 'Legacy Checkout' },
+        ],
+        environments: {
+          production: {
+            on: true,
+            archived: false,
+            salt: '9c2f41a8e70b42c191a5d3e8f021a4b9',
+            sel: '4d19ab73f82c4e91a03c17b2e854d10f',
+            lastModified: now - 26 * hour,
+            version: 14,
+            targets: [{ contextKind: 'user', variation: 0, values: ['usr_elena_rostova', 'usr_priya_nair'] }],
+            contextTargets: [],
+            rules: [
+              {
+                _id: 'rule_chk_us_rollout',
+                description: 'Gradual rollout for US Enterprise customers',
+                clauses: [
+                  { _id: 'cl_country', contextKind: 'user', attribute: 'country', op: 'in', values: ['US'], negate: false },
+                  { _id: 'cl_plan', contextKind: 'user', attribute: 'plan', op: 'in', values: ['enterprise'], negate: false },
+                ],
+                rollout: {
+                  bucketBy: 'key',
+                  contextKind: 'user',
+                  variations: [
+                    { variation: 0, weight: 20000 },
+                    { variation: 1, weight: 80000 },
+                  ],
+                },
+              },
+            ],
+            fallthrough: { variation: 1 },
+            offVariation: 1,
+            prerequisites: [{ key: 'stripe-apple-pay-killswitch', variation: 0 }],
+          },
+        },
+      },
+      currentVersion: {
+        key: 'checkout-v2-express',
+        name: 'Checkout v2 Express Flow',
+        kind: 'boolean',
+        temporary: true,
+        archived: false,
+        tags: ['checkout', 'payments', 'q4-release'],
+        variations: [
+          { _id: 'var_chk_true', value: true, name: 'Checkout v2' },
+          { _id: 'var_chk_false', value: false, name: 'Legacy Checkout' },
+        ],
+        environments: {
+          production: {
+            on: true,
+            archived: false,
+            salt: '9c2f41a8e70b42c191a5d3e8f021a4b9',
+            sel: '4d19ab73f82c4e91a03c17b2e854d10f',
+            lastModified: now - 2 * hour,
+            version: 15,
+            targets: [{ contextKind: 'user', variation: 0, values: ['usr_elena_rostova', 'usr_priya_nair'] }],
+            contextTargets: [],
+            rules: [
+              {
+                _id: 'rule_chk_us_rollout',
+                description: 'Gradual rollout for US Enterprise customers',
+                clauses: [
+                  { _id: 'cl_country', contextKind: 'user', attribute: 'country', op: 'in', values: ['US'], negate: false },
+                  { _id: 'cl_plan', contextKind: 'user', attribute: 'plan', op: 'in', values: ['enterprise'], negate: false },
+                ],
+                rollout: {
+                  bucketBy: 'key',
+                  contextKind: 'user',
+                  variations: [
+                    { variation: 0, weight: 35000 },
+                    { variation: 1, weight: 65000 },
+                  ],
+                },
+              },
+            ],
+            fallthrough: { variation: 1 },
+            offVariation: 1,
+            prerequisites: [{ key: 'stripe-apple-pay-killswitch', variation: 0 }],
+          },
+        },
       },
       instructions: [
         {
@@ -987,6 +1077,52 @@ export function createInitialSandboxData(): {
         name: 'Catalog Search Ranking Model',
         resources: ['proj/default:env/production:flag/search-ranking-algorithm'],
       },
+      previousVersion: {
+        variations: [
+          { _id: 'var_srch_bm25', value: 'bm25-classic', name: 'BM25 Classic' },
+          { _id: 'var_srch_hybrid', value: 'hybrid-semantic-v2', name: 'Hybrid Semantic v2' },
+          { _id: 'var_srch_personalized', value: 'personalized-ltr', name: 'Personalized LTR' },
+        ],
+        environments: {
+          production: {
+            on: true,
+            fallthrough: {
+              rollout: {
+                bucketBy: 'key',
+                contextKind: 'user',
+                variations: [
+                  { variation: 0, weight: 60000 },
+                  { variation: 1, weight: 35000 },
+                  { variation: 2, weight: 5000 },
+                ],
+              },
+            },
+          },
+        },
+      },
+      currentVersion: {
+        variations: [
+          { _id: 'var_srch_bm25', value: 'bm25-classic', name: 'BM25 Classic' },
+          { _id: 'var_srch_hybrid', value: 'hybrid-semantic-v2', name: 'Hybrid Semantic v2' },
+          { _id: 'var_srch_personalized', value: 'personalized-ltr', name: 'Personalized LTR' },
+        ],
+        environments: {
+          production: {
+            on: true,
+            fallthrough: {
+              rollout: {
+                bucketBy: 'key',
+                contextKind: 'user',
+                variations: [
+                  { variation: 0, weight: 50000 },
+                  { variation: 1, weight: 40000 },
+                  { variation: 2, weight: 10000 },
+                ],
+              },
+            },
+          },
+        },
+      },
       instructions: [
         {
           kind: 'updateFallthroughVariationOrRollout',
@@ -1008,6 +1144,30 @@ export function createInitialSandboxData(): {
         name: 'Real-Time Inventory Lock',
         resources: ['proj/default:env/production:flag/realtime-inventory-reservations'],
       },
+      previousVersion: {
+        variations: [
+          { _id: 'var_inv_on', value: true, name: 'Reserve Stock' },
+          { _id: 'var_inv_off', value: false, name: 'Best Effort' },
+        ],
+        environments: {
+          production: {
+            on: false,
+            targets: [],
+          },
+        },
+      },
+      currentVersion: {
+        variations: [
+          { _id: 'var_inv_on', value: true, name: 'Reserve Stock' },
+          { _id: 'var_inv_off', value: false, name: 'Best Effort' },
+        ],
+        environments: {
+          production: {
+            on: false,
+            targets: [{ contextKind: 'user', variation: 0, values: ['usr_qa_bot_01'] }],
+          },
+        },
+      },
       instructions: [
         { kind: 'addTargets', variationId: 'var_inv_on', contextKind: 'user', values: ['usr_qa_bot_01'] },
       ],
@@ -1026,6 +1186,18 @@ export function createInitialSandboxData(): {
         name: 'Beta Testers',
         resources: ['proj/default:env/production:segment/beta-testers'],
       },
+      previousVersion: {
+        key: 'beta-testers',
+        name: 'Beta Testers',
+        included: ['usr_elena_rostova', 'usr_marcus_chen'],
+        excluded: ['usr_qa_bot_01'],
+      },
+      currentVersion: {
+        key: 'beta-testers',
+        name: 'Beta Testers',
+        included: ['usr_elena_rostova', 'usr_marcus_chen', 'usr_devon_brooks'],
+        excluded: ['usr_qa_bot_01'],
+      },
       instructions: [{ kind: 'addIncludedUsers', values: ['usr_devon_brooks'] }],
     },
     {
@@ -1041,6 +1213,20 @@ export function createInitialSandboxData(): {
       target: {
         name: 'Production',
         resources: ['proj/default:env/production'],
+      },
+      previousVersion: {
+        key: 'production',
+        name: 'Production',
+        requireComments: false,
+        critical: false,
+        confirmChanges: true,
+      },
+      currentVersion: {
+        key: 'production',
+        name: 'Production',
+        requireComments: true,
+        critical: true,
+        confirmChanges: true,
       },
       delta: [
         { op: 'replace', path: '/requireComments', value: true },
@@ -1061,6 +1247,24 @@ export function createInitialSandboxData(): {
         name: 'Stripe & Apple Pay Processor',
         resources: ['proj/default:env/production:flag/stripe-apple-pay-killswitch'],
       },
+      previousVersion: {
+        variations: [
+          { _id: 'var_pay_on', value: true, name: 'Enabled' },
+          { _id: 'var_pay_off', value: false, name: 'Fallback Processor' },
+        ],
+        environments: {
+          production: { on: false },
+        },
+      },
+      currentVersion: {
+        variations: [
+          { _id: 'var_pay_on', value: true, name: 'Enabled' },
+          { _id: 'var_pay_off', value: false, name: 'Fallback Processor' },
+        ],
+        environments: {
+          production: { on: true },
+        },
+      },
       instructions: [{ kind: 'turnFlagOn' }],
     },
     {
@@ -1077,6 +1281,8 @@ export function createInitialSandboxData(): {
         name: '2025 Holiday Promo Ribbon',
         resources: ['proj/default:flag/legacy-holiday-promo-2025'],
       },
+      previousVersion: { key: 'legacy-holiday-promo-2025', archived: false },
+      currentVersion: { key: 'legacy-holiday-promo-2025', archived: true },
       delta: [{ op: 'replace', path: '/archived', value: true }],
     },
     // Additional realistic 30-day flag activity history for sparkline visualization
@@ -1094,6 +1300,58 @@ export function createInitialSandboxData(): {
         name: 'Checkout v2 Express Flow',
         resources: ['proj/default:env/production:flag/checkout-v2-express'],
       },
+      previousVersion: {
+        variations: [
+          { _id: 'var_chk_true', value: true, name: 'Checkout v2' },
+          { _id: 'var_chk_false', value: false, name: 'Legacy Checkout' },
+        ],
+        environments: {
+          production: {
+            on: true,
+            rules: [
+              {
+                _id: 'rule_chk_us_rollout',
+                description: 'Gradual rollout for US Enterprise customers',
+                clauses: [{ _id: 'cl_country', contextKind: 'user', attribute: 'country', op: 'in', values: ['US'], negate: false }],
+                rollout: {
+                  bucketBy: 'key',
+                  contextKind: 'user',
+                  variations: [
+                    { variation: 0, weight: 10000 },
+                    { variation: 1, weight: 90000 },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+      currentVersion: {
+        variations: [
+          { _id: 'var_chk_true', value: true, name: 'Checkout v2' },
+          { _id: 'var_chk_false', value: false, name: 'Legacy Checkout' },
+        ],
+        environments: {
+          production: {
+            on: true,
+            rules: [
+              {
+                _id: 'rule_chk_us_rollout',
+                description: 'Gradual rollout for US Enterprise customers',
+                clauses: [{ _id: 'cl_country', contextKind: 'user', attribute: 'country', op: 'in', values: ['US'], negate: false }],
+                rollout: {
+                  bucketBy: 'key',
+                  contextKind: 'user',
+                  variations: [
+                    { variation: 0, weight: 20000 },
+                    { variation: 1, weight: 80000 },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
     },
     {
       _id: 'aud_009',
@@ -1107,6 +1365,28 @@ export function createInitialSandboxData(): {
       target: {
         name: 'Checkout v2 Express Flow',
         resources: ['proj/default:env/production:flag/checkout-v2-express'],
+      },
+      previousVersion: {
+        variations: [
+          { _id: 'var_chk_true', value: true, name: 'Checkout v2' },
+          { _id: 'var_chk_false', value: false, name: 'Legacy Checkout' },
+        ],
+        environments: {
+          production: {
+            targets: [{ contextKind: 'user', variation: 0, values: ['usr_elena_rostova'] }],
+          },
+        },
+      },
+      currentVersion: {
+        variations: [
+          { _id: 'var_chk_true', value: true, name: 'Checkout v2' },
+          { _id: 'var_chk_false', value: false, name: 'Legacy Checkout' },
+        ],
+        environments: {
+          production: {
+            targets: [{ contextKind: 'user', variation: 0, values: ['usr_elena_rostova', 'usr_priya_nair'] }],
+          },
+        },
       },
     },
     {
@@ -1122,6 +1402,42 @@ export function createInitialSandboxData(): {
         name: 'Checkout v2 Express Flow',
         resources: ['proj/default:env/staging:flag/checkout-v2-express'],
       },
+      previousVersion: {
+        variations: [
+          { _id: 'var_chk_true', value: true, name: 'Checkout v2' },
+          { _id: 'var_chk_false', value: false, name: 'Legacy Checkout' },
+        ],
+        environments: {
+          staging: {
+            rules: [
+              {
+                _id: 'rule_stg_beta',
+                description: 'Beta Testers',
+                clauses: [{ _id: 'cl_seg', attribute: 'segmentMatch', op: 'segmentMatch', values: ['beta-testers'], negate: false }],
+                variation: 1,
+              },
+            ],
+          },
+        },
+      },
+      currentVersion: {
+        variations: [
+          { _id: 'var_chk_true', value: true, name: 'Checkout v2' },
+          { _id: 'var_chk_false', value: false, name: 'Legacy Checkout' },
+        ],
+        environments: {
+          staging: {
+            rules: [
+              {
+                _id: 'rule_stg_beta',
+                description: 'Beta Testers',
+                clauses: [{ _id: 'cl_seg', attribute: 'segmentMatch', op: 'segmentMatch', values: ['beta-testers'], negate: false }],
+                variation: 0,
+              },
+            ],
+          },
+        },
+      },
     },
     {
       _id: 'aud_011',
@@ -1135,6 +1451,41 @@ export function createInitialSandboxData(): {
       target: {
         name: 'Checkout v2 Express Flow',
         resources: ['proj/default:env/production:flag/checkout-v2-express'],
+      },
+      previousVersion: {
+        variations: [
+          { _id: 'var_chk_true', value: true, name: 'Checkout v2' },
+          { _id: 'var_chk_false', value: false, name: 'Legacy Checkout' },
+        ],
+        environments: {
+          production: { on: false, rules: [] },
+        },
+      },
+      currentVersion: {
+        variations: [
+          { _id: 'var_chk_true', value: true, name: 'Checkout v2' },
+          { _id: 'var_chk_false', value: false, name: 'Legacy Checkout' },
+        ],
+        environments: {
+          production: {
+            on: true,
+            rules: [
+              {
+                _id: 'rule_chk_us_rollout',
+                description: 'Gradual rollout for US Enterprise customers',
+                clauses: [{ _id: 'cl_country', contextKind: 'user', attribute: 'country', op: 'in', values: ['US'], negate: false }],
+                rollout: {
+                  bucketBy: 'key',
+                  contextKind: 'user',
+                  variations: [
+                    { variation: 0, weight: 10000 },
+                    { variation: 1, weight: 90000 },
+                  ],
+                },
+              },
+            ],
+          },
+        },
       },
     },
     {
@@ -1150,6 +1501,8 @@ export function createInitialSandboxData(): {
         name: 'Checkout v2 Express Flow',
         resources: ['proj/default:env/staging:flag/checkout-v2-express'],
       },
+      previousVersion: { environments: { staging: { on: false } } },
+      currentVersion: { environments: { staging: { on: true } } },
     },
     {
       _id: 'aud_013',
@@ -1163,6 +1516,14 @@ export function createInitialSandboxData(): {
       target: {
         name: 'Checkout v2 Express Flow',
         resources: ['proj/default:env/production:flag/checkout-v2-express'],
+      },
+      previousVersion: { environments: { production: { prerequisites: [] } } },
+      currentVersion: {
+        environments: {
+          production: {
+            prerequisites: [{ key: 'stripe-apple-pay-killswitch', variation: 0 }],
+          },
+        },
       },
     },
     {
@@ -1178,6 +1539,31 @@ export function createInitialSandboxData(): {
         name: 'Checkout v2 Express Flow',
         resources: ['proj/default:env/development:flag/checkout-v2-express'],
       },
+      previousVersion: {
+        variations: [
+          { _id: 'var_chk_true', value: true, name: 'Checkout v2' },
+          { _id: 'var_chk_false', value: false, name: 'Legacy Checkout' },
+        ],
+        environments: { development: { rules: [] } },
+      },
+      currentVersion: {
+        variations: [
+          { _id: 'var_chk_true', value: true, name: 'Checkout v2' },
+          { _id: 'var_chk_false', value: false, name: 'Legacy Checkout' },
+        ],
+        environments: {
+          development: {
+            rules: [
+              {
+                _id: 'rule_dev_qa',
+                description: 'Internal QA engineers',
+                clauses: [{ _id: 'cl_email', contextKind: 'user', attribute: 'email', op: 'endsWith', values: ['@acme-commerce.io'], negate: false }],
+                variation: 0,
+              },
+            ],
+          },
+        },
+      },
     },
     {
       _id: 'aud_015',
@@ -1191,6 +1577,14 @@ export function createInitialSandboxData(): {
       target: {
         name: 'Checkout v2 Express Flow',
         resources: ['proj/default:flag/checkout-v2-express'],
+      },
+      previousVersion: {
+        description: 'Express checkout experiment.',
+        tags: ['checkout'],
+      },
+      currentVersion: {
+        description: 'One-click express checkout experience with saved wallets and instant address autocomplete.',
+        tags: ['checkout', 'payments', 'q4-release'],
       },
     },
     {
@@ -1206,6 +1600,8 @@ export function createInitialSandboxData(): {
         name: 'Checkout v2 Express Flow',
         resources: ['proj/default:env/development:flag/checkout-v2-express'],
       },
+      previousVersion: { environments: { development: { on: false } } },
+      currentVersion: { environments: { development: { on: true } } },
     },
     {
       _id: 'aud_017',

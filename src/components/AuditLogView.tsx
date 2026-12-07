@@ -25,6 +25,8 @@ import {
   getInitials,
   normalizeHexColor,
 } from '../utils/formatters';
+import { extractEntrySnapshots } from '../utils/auditDiff';
+import { AuditDiffPanel } from './AuditDiffPanel';
 
 export type AuditKindFilter = 'all' | 'flag' | 'segment' | 'project' | 'environment';
 type ActionFilter = 'all' | 'toggled' | 'targeting' | 'created' | 'deleted';
@@ -57,6 +59,36 @@ function parseResourceSpecifier(resources?: string[]): ParsedResourceRef {
     flagKey: flagMatch?.[1],
     segmentKey: segMatch?.[1],
   };
+}
+
+function matchesSameAuditResource(target: AuditLogEntry, candidate: AuditLogEntry): boolean {
+  if (!candidate || candidate._id === target._id) return false;
+  if (candidate.date > target.date) return false;
+  if (target.kind && candidate.kind && candidate.kind !== target.kind) return false;
+
+  const tRef = parseResourceSpecifier(target.target?.resources);
+  const cRef = parseResourceSpecifier(candidate.target?.resources);
+
+  if (tRef.flagKey) {
+    if (cRef.flagKey !== tRef.flagKey) return false;
+    if (tRef.projectKey && cRef.projectKey && cRef.projectKey !== tRef.projectKey) return false;
+    return true;
+  }
+  if (tRef.segmentKey) {
+    if (cRef.segmentKey !== tRef.segmentKey) return false;
+    if (tRef.projectKey && cRef.projectKey && cRef.projectKey !== tRef.projectKey) return false;
+    if (tRef.envKey && cRef.envKey && cRef.envKey !== tRef.envKey) return false;
+    return true;
+  }
+  if (tRef.envKey) {
+    if (cRef.envKey !== tRef.envKey) return false;
+    if (tRef.projectKey && cRef.projectKey && cRef.projectKey !== tRef.projectKey) return false;
+    return true;
+  }
+  if (tRef.projectKey) {
+    return cRef.projectKey === tRef.projectKey;
+  }
+  return Boolean(target.name && candidate.name === target.name);
 }
 
 export interface AuditLogViewProps {
@@ -119,6 +151,18 @@ export function AuditLogView({
   const [loadingDetailIds, setLoadingDetailIds] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const loadSeqRef = useRef(0);
+  const entriesRef = useRef<AuditLogEntry[]>([]);
+  const fullEntriesRef = useRef<Record<string, AuditLogEntry>>({});
+  const rawEntryCacheRef = useRef<Record<string, AuditLogEntry>>({});
+  const inFlightDetailIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    entriesRef.current = entries;
+  }, [entries]);
+
+  useEffect(() => {
+    fullEntriesRef.current = fullEntries;
+  }, [fullEntries]);
 
   // Debounce server-side query text so typing doesn't trigger an API call per keystroke
   useEffect(() => {
@@ -401,21 +445,138 @@ export function AuditLogView({
   const allExpanded =
     filteredEntries.length > 0 && filteredEntries.every((e) => Boolean(expandedIds[e._id]));
 
-  const toggleEntryExpanded = async (entry: AuditLogEntry) => {
-    const nextOpen = !expandedIds[entry._id];
-    setExpandedIds((prev) => ({ ...prev, [entry._id]: nextOpen }));
-    if (nextOpen && !fullEntries[entry._id]) {
+  const fetchFullEntryIfNeeded = useCallback(
+    async (entry: AuditLogEntry) => {
+      const existing = fullEntriesRef.current[entry._id];
+      if (existing || inFlightDetailIdsRef.current.has(entry._id)) return;
+      inFlightDetailIdsRef.current.add(entry._id);
       setLoadingDetailIds((prev) => ({ ...prev, [entry._id]: true }));
       try {
-        const full = await client.getAuditLogEntry(entry._id);
-        if (full) {
-          setFullEntries((prev) => ({ ...prev, [entry._id]: full }));
+        const fetched =
+          rawEntryCacheRef.current[entry._id] || (await client.getAuditLogEntry(entry._id));
+        if (fetched) {
+          rawEntryCacheRef.current[entry._id] = fetched;
         }
+        let resolved: AuditLogEntry = fetched || entry;
+
+        // If the API returns `currentVersion` without `previousVersion`, resolve the immediately
+        // preceding snapshot for this resource so the split diff highlights ONLY the lines that changed.
+        const { previous, current } = extractEntrySnapshots(resolved);
+        const isCreationEvent = /^created\b/i.test((resolved.titleVerb || '').trim());
+
+        if (current !== undefined && previous === undefined && !isCreationEvent) {
+          const parsed = parseResourceSpecifier(
+            resolved.target?.resources || entry.target?.resources
+          );
+          const localList = entriesRef.current;
+          const targetIdxInLocal = localList.findIndex((e) => e._id === resolved._id);
+          const candidateMap = new Map<string, AuditLogEntry>();
+
+          for (let i = 0; i < localList.length; i += 1) {
+            const cand = localList[i];
+            if (!matchesSameAuditResource(resolved, cand)) continue;
+            if (cand.date === resolved.date && targetIdxInLocal !== -1 && i <= targetIdxInLocal) {
+              continue;
+            }
+            candidateMap.set(cand._id, cand);
+          }
+
+          const needProjectWideLookup =
+            candidateMap.size === 0 ||
+            hasActiveFilters ||
+            (resolved.kind === 'flag' && selectedEnvKey !== 'all');
+
+          if (needProjectWideLookup && (parsed.projectKey || parsed.flagKey)) {
+            try {
+              const olderRemote = await client.listAuditLogs({
+                kind:
+                  resolved.kind === 'flag' ||
+                  resolved.kind === 'segment' ||
+                  resolved.kind === 'project' ||
+                  resolved.kind === 'environment'
+                    ? (resolved.kind as AuditKindFilter)
+                    : 'all',
+                projectKey: parsed.projectKey,
+                environmentKey: resolved.kind === 'flag' ? undefined : parsed.envKey,
+                flagKey: parsed.flagKey,
+                scope:
+                  resolved.kind === 'flag'
+                    ? parsed.projectKey
+                      ? 'project'
+                      : 'all'
+                    : parsed.envKey && parsed.projectKey
+                      ? 'environment'
+                      : parsed.projectKey
+                        ? 'project'
+                        : 'all',
+                before: resolved.date + 1,
+                limit: 10,
+              });
+              for (const cand of olderRemote) {
+                if (matchesSameAuditResource(resolved, cand)) {
+                  if (cand.date === resolved.date && targetIdxInLocal !== -1) {
+                    const candIdx = localList.findIndex((e) => e._id === cand._id);
+                    if (candIdx !== -1 && candIdx <= targetIdxInLocal) continue;
+                  }
+                  candidateMap.set(cand._id, cand);
+                }
+              }
+            } catch {
+              // Best-effort lookup
+            }
+          }
+
+          const sortedCandidates = Array.from(candidateMap.values()).sort((a, b) => {
+            if (b.date !== a.date) return b.date - a.date;
+            const idxA = localList.findIndex((e) => e._id === a._id);
+            const idxB = localList.findIndex((e) => e._id === b._id);
+            if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+            return 0;
+          });
+
+          for (const prevCand of sortedCandidates.slice(0, 3)) {
+            try {
+              const prevRaw =
+                rawEntryCacheRef.current[prevCand._id] ||
+                fullEntriesRef.current[prevCand._id] ||
+                (await client.getAuditLogEntry(prevCand._id));
+              if (prevRaw) {
+                rawEntryCacheRef.current[prevCand._id] = prevRaw;
+                const { current: prevSnapshot } = extractEntrySnapshots(prevRaw);
+                if (prevSnapshot !== undefined) {
+                  resolved = {
+                    ...resolved,
+                    previousVersion: prevSnapshot,
+                  };
+                  break;
+                }
+              }
+            } catch {
+              // Try next older candidate
+            }
+          }
+        }
+
+        fullEntriesRef.current = {
+          ...fullEntriesRef.current,
+          [entry._id]: resolved,
+        };
+        setFullEntries((prev) => ({ ...prev, [entry._id]: resolved }));
       } catch {
         // Fallback to summary entry
       } finally {
+        inFlightDetailIdsRef.current.delete(entry._id);
         setLoadingDetailIds((prev) => ({ ...prev, [entry._id]: false }));
       }
+    },
+    [client, hasActiveFilters, selectedEnvKey]
+  );
+
+  const toggleEntryExpanded = async (entry: AuditLogEntry) => {
+    const nextOpen = !expandedIds[entry._id];
+    setExpandedIds((prev) => ({ ...prev, [entry._id]: nextOpen }));
+    if (nextOpen) {
+      await fetchFullEntryIfNeeded(entry);
     }
   };
 
@@ -426,6 +587,12 @@ export function AuditLogView({
       const next: Record<string, boolean> = {};
       for (const e of filteredEntries) next[e._id] = true;
       setExpandedIds(next);
+      for (const e of filteredEntries) {
+        const { previous, current } = extractEntrySnapshots(e);
+        if (!fullEntriesRef.current[e._id] && !(previous !== undefined && current !== undefined)) {
+          void fetchFullEntryIfNeeded(e);
+        }
+      }
     }
   };
 
@@ -908,15 +1075,16 @@ export function AuditLogView({
           </div>
         ) : (
           <div className="space-y-6">
-            {groupedByDate.map((group) => (
+            {groupedByDate.map((group, groupIdx) => (
               <div key={group.heading} className="space-y-2.5">
                 <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
                   {group.heading}
                 </h3>
 
                 <div className="space-y-2.5">
-                  {group.items.map((entry) => {
+                  {group.items.map((entry, itemIdx) => {
                     const isExpanded = Boolean(expandedIds[entry._id]);
+                    const isLatestEntry = groupIdx === 0 && itemIdx === 0;
                     const detail = fullEntries[entry._id] || entry;
                     const isLoadingDetail = Boolean(loadingDetailIds[entry._id]);
                     const actorName = entry.member
@@ -936,20 +1104,24 @@ export function AuditLogView({
                         key={entry._id}
                         className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden transition-colors hover:border-slate-300 dark:hover:border-slate-700"
                       >
-                        <div className="px-4 py-3.5 flex items-start justify-between gap-4">
-                          <div className="flex items-start gap-3.5 min-w-0">
+                        <div className="px-4 py-3.5 flex items-start justify-between gap-3.5 min-w-0">
+                          <div className="flex items-start gap-3 min-w-0 flex-1">
                             <span className="w-8 h-8 rounded-full bg-[#4D7C0F] text-white text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
                               {initials}
                             </span>
 
-                            <div className="min-w-0 space-y-1">
+                            <div className="min-w-0 flex-1 space-y-1">
                               {/* Activity summary sentence with highlighted entities */}
-                              <div className="text-[14px] leading-snug text-slate-800 dark:text-slate-200">
+                              <div className="text-[14px] leading-snug text-slate-800 dark:text-slate-200 break-words">
                                 <span className="font-semibold text-[#3B5BDB] dark:text-[#7B91FF]">
                                   {actorName}
                                 </span>{' '}
                                 <span>{entry.titleVerb || 'updated'}</span>{' '}
-                                {entry.kind === 'flag' ? 'the flag ' : `${entry.kind} `}
+                                {entry.kind === 'flag'
+                                  ? /\bflag\b/i.test(entry.titleVerb || '')
+                                    ? ''
+                                    : 'the flag '
+                                  : `${entry.kind} `}
                                 {parsed.flagKey ? (
                                   <button
                                     type="button"
@@ -984,53 +1156,14 @@ export function AuditLogView({
                                 )}
                               </div>
 
-                              {/* Optional short description if informative */}
-                              {entry.shortDescription && (
-                                <p className="text-xs text-slate-600 dark:text-slate-400">
-                                  {entry.shortDescription}
-                                </p>
-                              )}
-
-                              {entry.comment && (
-                                <div className="text-xs text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 rounded-md px-2.5 py-1.5 inline-block">
-                                  “{entry.comment}”
-                                </div>
-                              )}
-
-                              {/* Timestamp · Flag key · Email · View details · Copy link */}
-                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400 pt-0.5">
+                              {/* Timestamp · View/Hide details · Copy link (clean & minimal until expanded) */}
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
                                 <span
                                   className="font-mono tabular-nums"
                                   title={formatExactTimestamp(entry.date)}
                                 >
                                   {formatTimeOfDay(entry.date)}
                                 </span>
-                                {entry.member?.email && (
-                                  <>
-                                    <span aria-hidden="true">•</span>
-                                    <button
-                                      type="button"
-                                      onClick={() => setEmailQuery(entry.member!.email)}
-                                      title="Filter by this user email"
-                                      className="font-mono text-[11px] text-slate-500 dark:text-slate-400 hover:text-[#3B5BDB] dark:hover:text-[#7B91FF] transition-colors"
-                                    >
-                                      {entry.member.email}
-                                    </button>
-                                  </>
-                                )}
-                                {parsed.flagKey && (
-                                  <>
-                                    <span aria-hidden="true">•</span>
-                                    <button
-                                      type="button"
-                                      onClick={() => setFlagKeyQuery(parsed.flagKey!)}
-                                      title="Filter by this flag key"
-                                      className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:text-[#3B5BDB] dark:hover:text-[#7B91FF] transition-colors"
-                                    >
-                                      {parsed.flagKey}
-                                    </button>
-                                  </>
-                                )}
                                 <span aria-hidden="true">•</span>
                                 <button
                                   type="button"
@@ -1056,50 +1189,30 @@ export function AuditLogView({
                             </div>
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => void toggleEntryExpanded(entry)}
-                            aria-label={isExpanded ? 'Collapse details' : 'Expand details'}
-                            className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 transition-colors"
-                          >
-                            {isExpanded ? (
-                              <Minimize2 className="w-4 h-4" />
-                            ) : (
-                              <Maximize2 className="w-4 h-4" />
+                          <div className="flex items-center gap-2 shrink-0">
+                            {isLatestEntry && (
+                              <span className="px-2 py-0.5 rounded bg-[#E0E7FF] dark:bg-[#405BFF]/20 text-[#3B5BDB] dark:text-[#8CA0FF] text-[11px] font-semibold">
+                                Current
+                              </span>
                             )}
-                          </button>
+                            <button
+                              type="button"
+                              onClick={() => void toggleEntryExpanded(entry)}
+                              aria-label={isExpanded ? 'Collapse details' : 'Expand details'}
+                              className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 transition-colors"
+                            >
+                              {isExpanded ? (
+                                <Minimize2 className="w-4 h-4" />
+                              ) : (
+                                <Maximize2 className="w-4 h-4" />
+                              )}
+                            </button>
+                          </div>
                         </div>
 
-                        {/* Inline Expandable Details / JSON Diff */}
+                        {/* Inline Expandable LaunchDarkly Side-by-Side Diff */}
                         {isExpanded && (
-                          <div className="px-5 py-4 border-t border-slate-200 dark:border-slate-800 bg-[#F8FAFC] dark:bg-[#0B1018] space-y-3 text-xs">
-                            {detail.target?.resources && detail.target.resources.length > 0 && (
-                              <div className="space-y-1">
-                                <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                                  Affected resource specifiers
-                                </div>
-                                <div className="flex flex-wrap gap-1.5">
-                                  {detail.target.resources.map((res) => (
-                                    <code
-                                      key={res}
-                                      className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono text-[11px] text-slate-700 dark:text-slate-300"
-                                    >
-                                      {res}
-                                    </code>
-                                  ))}
-                                </div>
-                              </div>
-                            )}
-
-                            <div className="space-y-1">
-                              <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                                {isLoadingDetail ? 'Loading full audit payload…' : 'Audit entry JSON payload'}
-                              </div>
-                              <pre className="p-3 rounded-lg bg-[#18181B] text-slate-100 font-mono text-[11px] overflow-x-auto leading-relaxed max-h-72">
-                                {JSON.stringify(detail, null, 2)}
-                              </pre>
-                            </div>
-                          </div>
+                          <AuditDiffPanel entry={detail} isLoading={isLoadingDetail} />
                         )}
                       </article>
                     );

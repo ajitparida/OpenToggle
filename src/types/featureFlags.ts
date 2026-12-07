@@ -323,6 +323,12 @@ export interface AuditLogEntry {
     name: string;
     resources: string[];
   };
+  accesses?: Array<{
+    action: string;
+    resource: string;
+  }>;
+  previousVersion?: unknown;
+  currentVersion?: unknown;
   delta?: unknown;
   instructions?: SemanticPatchInstruction[];
 }

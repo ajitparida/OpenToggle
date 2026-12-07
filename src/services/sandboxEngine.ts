@@ -161,11 +161,14 @@ export class SandboxEngine {
   patchProject(projectKey: string, patch: JsonPatchOp[], comment?: string): Project {
     const project = this.projects.find((p) => p.key === projectKey);
     if (!project) throw new Error(`Project "${projectKey}" not found.`);
+    const previousVersion = { key: project.key, name: project.name, tags: [...project.tags] };
 
     for (const op of patch) {
       if (op.path === '/name' && typeof op.value === 'string') project.name = op.value;
       if (op.path === '/tags' && Array.isArray(op.value)) project.tags = op.value as string[];
     }
+
+    const currentVersion = { key: project.key, name: project.name, tags: [...project.tags] };
 
     this.recordAudit({
       kind: 'project',
@@ -175,6 +178,8 @@ export class SandboxEngine {
       description: `Applied ${patch.length} change(s) to project ${project.key}.`,
       comment,
       target: { name: project.name, resources: [`proj/${project.key}`] },
+      previousVersion,
+      currentVersion,
       delta: patch,
     });
 
@@ -263,6 +268,16 @@ export class SandboxEngine {
     if (!project) throw new Error(`Project "${projectKey}" not found.`);
     const env = project.environments.find((e) => e.key === envKey);
     if (!env) throw new Error(`Environment "${envKey}" not found.`);
+    const previousVersion = {
+      key: env.key,
+      name: env.name,
+      color: env.color,
+      critical: env.critical,
+      requireComments: env.requireComments,
+      confirmChanges: env.confirmChanges,
+      defaultTtl: env.defaultTtl,
+      secureMode: env.secureMode,
+    };
 
     for (const op of patch) {
       if (op.path === '/name' && typeof op.value === 'string') env.name = op.value;
@@ -274,6 +289,17 @@ export class SandboxEngine {
       if (op.path === '/secureMode' && typeof op.value === 'boolean') env.secureMode = op.value;
     }
 
+    const currentVersion = {
+      key: env.key,
+      name: env.name,
+      color: env.color,
+      critical: env.critical,
+      requireComments: env.requireComments,
+      confirmChanges: env.confirmChanges,
+      defaultTtl: env.defaultTtl,
+      secureMode: env.secureMode,
+    };
+
     this.recordAudit({
       kind: 'environment',
       name: env.name,
@@ -282,6 +308,8 @@ export class SandboxEngine {
       description: `Applied ${patch.length} patch operation(s) to environment "${env.key}".`,
       comment,
       target: { name: env.name, resources: [`proj/${projectKey}:env/${env.key}`] },
+      previousVersion,
+      currentVersion,
       delta: patch,
     });
 
@@ -408,6 +436,15 @@ export class SandboxEngine {
       shortDescription: `Created ${flag.kind} flag "${flag.name}" (${flag.key})`,
       description: `Created feature flag "${flag.key}" in project "${project.name}".`,
       target: { name: flag.name, resources: [`proj/${projectKey}:flag/${flag.key}`] },
+      currentVersion: {
+        key: flag.key,
+        name: flag.name,
+        description: flag.description,
+        kind: flag.kind,
+        temporary: flag.temporary,
+        tags: [...flag.tags],
+        variations: structuredClone(flag.variations),
+      },
     });
 
     return structuredClone(flag);
@@ -424,6 +461,16 @@ export class SandboxEngine {
     if (!flag) throw new Error(`Flag "${flagKey}" not found.`);
 
     const envCfg = environmentKey ? flag.environments[environmentKey] : undefined;
+    const previousVersion = environmentKey && envCfg
+      ? {
+          variations: structuredClone(flag.variations),
+          archived: flag.archived,
+          environments: { [environmentKey]: structuredClone(envCfg) },
+        }
+      : {
+          variations: structuredClone(flag.variations),
+          archived: flag.archived,
+        };
     const summaries: string[] = [];
 
     const findVarIndexById = (varId: unknown): number => {
@@ -624,6 +671,17 @@ export class SandboxEngine {
       envCfg.version += 1;
     }
 
+    const currentVersion = environmentKey && envCfg
+      ? {
+          variations: structuredClone(flag.variations),
+          archived: flag.archived,
+          environments: { [environmentKey]: structuredClone(envCfg) },
+        }
+      : {
+          variations: structuredClone(flag.variations),
+          archived: flag.archived,
+        };
+
     this.recordAudit({
       kind: 'flag',
       name: flag.name,
@@ -639,6 +697,8 @@ export class SandboxEngine {
             : `proj/${projectKey}:flag/${flag.key}`,
         ],
       },
+      previousVersion,
+      currentVersion,
       instructions,
     });
 
@@ -648,6 +708,15 @@ export class SandboxEngine {
   jsonPatchFlag(projectKey: string, flagKey: string, patch: JsonPatchOp[], comment?: string): FeatureFlag {
     const flag = (this.flagsByProject[projectKey] || []).find((f) => f.key === flagKey);
     if (!flag) throw new Error(`Flag "${flagKey}" not found.`);
+
+    const previousVersion = {
+      name: flag.name,
+      description: flag.description,
+      temporary: flag.temporary,
+      archived: flag.archived,
+      tags: [...flag.tags],
+      clientSideAvailability: flag.clientSideAvailability ? structuredClone(flag.clientSideAvailability) : undefined,
+    };
 
     const changes: string[] = [];
     for (const op of patch) {
@@ -675,6 +744,15 @@ export class SandboxEngine {
       }
     }
 
+    const currentVersion = {
+      name: flag.name,
+      description: flag.description,
+      temporary: flag.temporary,
+      archived: flag.archived,
+      tags: [...flag.tags],
+      clientSideAvailability: flag.clientSideAvailability ? structuredClone(flag.clientSideAvailability) : undefined,
+    };
+
     this.recordAudit({
       kind: 'flag',
       name: flag.name,
@@ -683,6 +761,8 @@ export class SandboxEngine {
       description: changes.join('\n') || `Updated metadata on ${flag.key}.`,
       comment,
       target: { name: flag.name, resources: [`proj/${projectKey}:flag/${flag.key}`] },
+      previousVersion,
+      currentVersion,
       delta: patch,
     });
 
@@ -757,6 +837,16 @@ export class SandboxEngine {
     const seg = list.find((s) => s.key === segmentKey);
     if (!seg) throw new Error(`Segment "${segmentKey}" not found.`);
 
+    const previousVersion = {
+      key: seg.key,
+      name: seg.name,
+      description: seg.description,
+      tags: [...seg.tags],
+      included: [...seg.included],
+      excluded: [...seg.excluded],
+      rules: structuredClone(seg.rules),
+    };
+
     if (updated.name !== undefined) seg.name = updated.name;
     if (updated.description !== undefined) seg.description = updated.description;
     if (updated.tags !== undefined) seg.tags = updated.tags;
@@ -764,6 +854,16 @@ export class SandboxEngine {
     if (updated.excluded !== undefined) seg.excluded = updated.excluded;
     if (updated.rules !== undefined) seg.rules = structuredClone(updated.rules);
     seg.version += 1;
+
+    const currentVersion = {
+      key: seg.key,
+      name: seg.name,
+      description: seg.description,
+      tags: [...seg.tags],
+      included: [...seg.included],
+      excluded: [...seg.excluded],
+      rules: structuredClone(seg.rules),
+    };
 
     this.recordAudit({
       kind: 'segment',
@@ -776,6 +876,8 @@ export class SandboxEngine {
         name: seg.name,
         resources: [`proj/${projectKey}:env/${environmentKey}:segment/${seg.key}`],
       },
+      previousVersion,
+      currentVersion,
       delta: updated,
     });
 
