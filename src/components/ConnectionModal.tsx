@@ -2,23 +2,45 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Code2,
   Copy,
   Eye,
   EyeOff,
+  Globe,
   Info,
   KeyRound,
   RotateCcw,
   ShieldCheck,
+  SlidersHorizontal,
   X,
+  Zap,
 } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AUTH_HEADER_OPTIONS,
+  AUTH_SCHEME_OPTIONS,
+  DEFAULT_PROVIDER_ID,
+  PROVIDER_PRESETS,
+  buildDefaultProviderConfig,
+  getProviderDisplayHost,
+  getProviderPreset,
+} from '../config/providers';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { ExtendDurationDays, LDRegion, SessionDurationDays } from '../types/launchdarkly';
+import type {
+  ApiRegion,
+  AuthHeaderName,
+  AuthScheme,
+  ExtendDurationDays,
+  ProviderConnectionConfig,
+  ProviderId,
+  SessionDurationDays,
+} from '../types/featureFlags';
 import { formatExactTimestamp, maskSecret, normalizeHexColor } from '../utils/formatters';
 
-type SdkLang = 'react' | 'node' | 'js';
+type SdkLang = 'react' | 'node' | 'js' | 'rest';
 
 const DURATION_OPTIONS: { days: SessionDurationDays; label: string; hint: string }[] = [
   { days: 0, label: 'Session only', hint: '12h server cap' },
@@ -27,10 +49,19 @@ const DURATION_OPTIONS: { days: SessionDurationDays; label: string; hint: string
   { days: 30, label: '30 days', hint: 'Max lifetime' },
 ];
 
+function formatHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
 export function ConnectionModal() {
   const {
     mode,
     region,
+    providerConfig,
     sessionExpiresAt,
     sessionMaxExpiresAt,
     sessionRememberDays,
@@ -51,13 +82,33 @@ export function ConnectionModal() {
 
   const [activeTab, setActiveTab] = useState<'api' | 'sdk'>(connectionModalTab);
   const [tokenInput, setTokenInput] = useState('');
-  const [selectedRegion, setSelectedRegion] = useState<LDRegion>(region);
+  const [selectedProviderId, setSelectedProviderId] = useState<ProviderId>(providerConfig.providerId);
+  const [providerNameInput, setProviderNameInput] = useState<string>(
+    providerConfig.providerName || ''
+  );
+  const [selectedRegion, setSelectedRegion] = useState<ApiRegion>(providerConfig.region || region);
+  const [apiBaseUrlInput, setApiBaseUrlInput] = useState<string>(providerConfig.apiBaseUrl);
+  const [apiPathPrefixInput, setApiPathPrefixInput] = useState<string>(
+    providerConfig.apiPathPrefix || ''
+  );
+  const [authHeaderName, setAuthHeaderName] = useState<AuthHeaderName>(providerConfig.authHeaderName);
+  const [authScheme, setAuthScheme] = useState<AuthScheme>(providerConfig.authScheme);
+  const [apiVersionHeader, setApiVersionHeader] = useState<string>(
+    providerConfig.apiVersionHeader || ''
+  );
+  const [apiVersionValue, setApiVersionValue] = useState<string>(
+    providerConfig.apiVersionValue || ''
+  );
+  const [showAdvanced, setShowAdvanced] = useState<boolean>(providerConfig.providerId === 'custom');
   const [rememberDays, setRememberDays] = useState<SessionDurationDays>(sessionRememberDays);
   const [showToken, setShowToken] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [extendingDays, setExtendingDays] = useState<ExtendDurationDays | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [quickFillApplied, setQuickFillApplied] = useState<'us' | 'eu' | null>(null);
+  const tokenInputRef = useRef<HTMLInputElement>(null);
+  const wasOpenRef = useRef(false);
 
   // SDK tab states
   const [selectedEnvKey, setSelectedEnvKey] = useState<string>('');
@@ -66,16 +117,28 @@ export function ConnectionModal() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (connectionModalOpen) {
+    if (connectionModalOpen && !wasOpenRef.current) {
       setActiveTab(connectionModalTab);
-      setSelectedRegion(region);
+      setSelectedProviderId(providerConfig.providerId);
+      setProviderNameInput(providerConfig.providerName || '');
+      setSelectedRegion(providerConfig.region || region);
+      setApiBaseUrlInput(providerConfig.apiBaseUrl);
+      setApiPathPrefixInput(providerConfig.apiPathPrefix || '');
+      setAuthHeaderName(providerConfig.authHeaderName);
+      setAuthScheme(providerConfig.authScheme);
+      setApiVersionHeader(providerConfig.apiVersionHeader || '');
+      setApiVersionValue(providerConfig.apiVersionValue || '');
+      setShowAdvanced(providerConfig.providerId === 'custom');
       setRememberDays(sessionRememberDays);
       setSelectedEnvKey(activeEnvironment?.key || activeProject?.environments[0]?.key || '');
       setErrorMsg(null);
+      setQuickFillApplied(null);
     }
+    wasOpenRef.current = connectionModalOpen;
   }, [
     connectionModalOpen,
     connectionModalTab,
+    providerConfig,
     region,
     sessionRememberDays,
     activeEnvironment,
@@ -96,6 +159,55 @@ export function ConnectionModal() {
 
   if (!connectionModalOpen) return null;
 
+  const activePreset = getProviderPreset(selectedProviderId);
+
+  const applyProviderPreset = (nextProviderId: ProviderId) => {
+    const defaults = buildDefaultProviderConfig(nextProviderId, 'us');
+    setSelectedProviderId(defaults.providerId);
+    setProviderNameInput(defaults.providerName || '');
+    setSelectedRegion(defaults.region);
+    setApiBaseUrlInput(defaults.apiBaseUrl);
+    setApiPathPrefixInput(defaults.apiPathPrefix || '');
+    setAuthHeaderName(defaults.authHeaderName);
+    setAuthScheme(defaults.authScheme);
+    setApiVersionHeader(defaults.apiVersionHeader || '');
+    setApiVersionValue(defaults.apiVersionValue || '');
+    setShowAdvanced(nextProviderId === 'custom');
+    setQuickFillApplied(null);
+    setErrorMsg(null);
+  };
+
+  const applyRegionSelection = (nextRegion: 'us' | 'eu') => {
+    setSelectedRegion(nextRegion);
+    if (activePreset.supportsRegions) {
+      const nextUrl =
+        nextRegion === 'eu' && activePreset.euBaseUrl
+          ? activePreset.euBaseUrl
+          : activePreset.defaultBaseUrl;
+      setApiBaseUrlInput(nextUrl);
+    }
+  };
+
+  const handleQuickFillLaunchDarkly = (targetRegion: 'us' | 'eu' = 'us') => {
+    const defaults = buildDefaultProviderConfig(DEFAULT_PROVIDER_ID, targetRegion);
+    setSelectedProviderId(defaults.providerId);
+    setProviderNameInput(defaults.providerName || 'LaunchDarkly');
+    setSelectedRegion(defaults.region);
+    setApiBaseUrlInput(defaults.apiBaseUrl);
+    setApiPathPrefixInput(defaults.apiPathPrefix || '/api/v2');
+    setAuthHeaderName(defaults.authHeaderName);
+    setAuthScheme(defaults.authScheme);
+    setApiVersionHeader(defaults.apiVersionHeader || 'LD-API-Version');
+    setApiVersionValue(defaults.apiVersionValue || '20240415');
+    setShowAdvanced(false);
+    setErrorMsg(null);
+    setQuickFillApplied(targetRegion);
+    window.setTimeout(() => {
+      tokenInputRef.current?.focus();
+      tokenInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 30);
+  };
+
   const selectedEnv =
     activeProject?.environments.find((e) => e.key === selectedEnvKey) ||
     activeEnvironment ||
@@ -112,13 +224,49 @@ export function ConnectionModal() {
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+
+    const trimmedUrl = apiBaseUrlInput.trim().replace(/\/+$/, '');
+    if (!trimmedUrl) {
+      setErrorMsg('Please enter an HTTPS API Base URL for your flag provider.');
+      return;
+    }
+
+    try {
+      const parsed = new URL(trimmedUrl);
+      if (parsed.protocol !== 'https:') {
+        setErrorMsg('API Base URL must use HTTPS (https://).');
+        return;
+      }
+    } catch {
+      setErrorMsg('Please enter a valid HTTPS API Base URL (e.g., https://api.example.com).');
+      return;
+    }
+
+    const normalizedPrefix = apiPathPrefixInput.trim()
+      ? apiPathPrefixInput.trim().startsWith('/')
+        ? apiPathPrefixInput.trim().replace(/\/+$/, '')
+        : `/${apiPathPrefixInput.trim().replace(/\/+$/, '')}`
+      : '';
+
+    const nextProvider: ProviderConnectionConfig = {
+      providerId: selectedProviderId,
+      providerName: providerNameInput.trim() || activePreset.name,
+      region: activePreset.supportsRegions ? selectedRegion : 'custom',
+      apiBaseUrl: trimmedUrl,
+      apiPathPrefix: normalizedPrefix,
+      authHeaderName,
+      authScheme,
+      apiVersionHeader: apiVersionHeader.trim() || undefined,
+      apiVersionValue: apiVersionValue.trim() || undefined,
+    };
+
     setSubmitting(true);
     try {
-      await connectLiveApi(tokenInput, selectedRegion, rememberDays);
+      await connectLiveApi(tokenInput, nextProvider, rememberDays);
       setTokenInput('');
       setConnectionModalOpen(false);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to authenticate with LaunchDarkly.');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to authenticate with the flag provider.');
     } finally {
       setSubmitting(false);
     }
@@ -149,28 +297,61 @@ export function ConnectionModal() {
   const sdkSnippet = (() => {
     const clientSideId = selectedEnv?._id || 'YOUR_CLIENT_SIDE_ID';
     const sdkKey = selectedEnv?.apiKey || 'YOUR_SDK_KEY';
-    if (sdkLang === 'react') {
-      return `import { withLDProvider, useFlags } from 'launchdarkly-react-client-sdk';
+    const baseUrl = providerConfig.apiBaseUrl || 'https://api.example.com';
+    const prefix = providerConfig.apiPathPrefix || '/api/v2';
+    const authPreview =
+      providerConfig.authScheme === 'raw'
+        ? 'YOUR_API_KEY'
+        : `${providerConfig.authScheme} YOUR_API_KEY`;
 
-export default withLDProvider({
-  clientSideID: '${clientSideId}',
-  context: { kind: 'user', key: 'user-123', name: 'Alex' },
-})(App);`;
+    if (sdkLang === 'react') {
+      return `import { OpenFeature, OpenFeatureProvider, useBooleanFlagValue } from '@openfeature/react-sdk';
+
+// Register your provider adapter (e.g., ${providerConfig.providerName})
+await OpenFeature.setProviderAndWait(
+  createFlagProvider({ clientKey: '${clientSideId}' })
+);
+
+export function FeatureBanner() {
+  const enabled = useBooleanFlagValue('your-flag-key', false);
+  return enabled ? <NewExperience /> : <LegacyExperience />;
+}`;
     }
     if (sdkLang === 'node') {
-      return `import * as LaunchDarkly from '@launchdarkly/node-server-sdk';
+      return `import { OpenFeature } from '@openfeature/server-sdk';
 
-const client = LaunchDarkly.init('${sdkKey}');
-await client.waitForInitialization({ timeout: 10 });
-const enabled = await client.variation('your-flag-key', { kind: 'user', key: 'user-123' }, false);`;
-    }
-    return `import * as LDClient from 'launchdarkly-js-client-sdk';
+// Initialize server provider (${providerConfig.providerName})
+await OpenFeature.setProviderAndWait(
+  createServerFlagProvider({ sdkKey: '${sdkKey}' })
+);
 
-const client = LDClient.initialize('${clientSideId}', { kind: 'user', key: 'user-123' });
-client.on('ready', () => {
-  const value = client.variation('your-flag-key', false);
+const client = OpenFeature.getClient();
+const enabled = await client.getBooleanValue('your-flag-key', false, {
+  targetingKey: 'user-123',
+  kind: 'user',
 });`;
+    }
+    if (sdkLang === 'rest') {
+      const versionHeaderLine =
+        providerConfig.apiVersionHeader && providerConfig.apiVersionValue
+          ? `\n  -H '${providerConfig.apiVersionHeader}: ${providerConfig.apiVersionValue}' \\`
+          : '';
+      return `curl -X GET '${baseUrl}${prefix}/flags/${activeProject?.key || 'default'}' \\
+  -H '${providerConfig.authHeaderName}: ${authPreview}' \\${versionHeaderLine}
+  -H 'Accept: application/json'`;
+    }
+    return `import { OpenFeature } from '@openfeature/web-sdk';
+
+await OpenFeature.setContext({ targetingKey: 'user-123', kind: 'user' });
+await OpenFeature.setProviderAndWait(
+  createWebFlagProvider({ clientKey: '${clientSideId}' })
+);
+
+const client = OpenFeature.getClient();
+const value = client.getBooleanValue('your-flag-key', false);`;
   })();
+
+  const activeHostLabel = getProviderDisplayHost(providerConfig);
 
   return (
     <div
@@ -195,7 +376,7 @@ client.on('ready', () => {
                 id="connection-modal-title"
                 className="font-display font-semibold text-base text-slate-900 dark:text-white"
               >
-                LaunchDarkly API & SDK Setup
+                Provider API & SDK Setup
               </h2>
             </div>
             <button
@@ -218,7 +399,7 @@ client.on('ready', () => {
                   : 'border-transparent text-slate-500 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              REST API Connection
+              Provider API Connection
             </button>
             <button
               type="button"
@@ -243,12 +424,14 @@ client.on('ready', () => {
                 <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white">
                   <CheckCircle2
                     className={`w-4 h-4 shrink-0 ${
-                      mode === 'live' ? 'text-emerald-600 dark:text-emerald-400' : 'text-[#405BFF] dark:text-[#7B91FF]'
+                      mode === 'live'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-[#405BFF] dark:text-[#7B91FF]'
                     }`}
                   />
-                  <span>
+                  <span className="truncate">
                     {mode === 'live'
-                      ? `Connected to LaunchDarkly REST API v2 (${region.toUpperCase()})`
+                      ? `Connected to ${providerConfig.providerName} (${activeHostLabel})`
                       : 'Running in Interactive Sandbox Mode'}
                   </span>
                 </div>
@@ -256,7 +439,7 @@ client.on('ready', () => {
                   {mode === 'live'
                     ? callerIdentity?.email
                       ? `Authenticated as ${callerIdentity.firstName || ''} ${callerIdentity.lastName || ''} (${callerIdentity.email})`
-                      : `Authenticated with ${callerIdentity?.tokenName || 'Access Token'}`
+                      : `Authenticated with ${callerIdentity?.tokenName || 'API Key'}`
                     : 'All flags, targeting rules, segments, contexts, and change history are interactive locally.'}
                 </p>
                 {mode === 'live' && (
@@ -332,9 +515,9 @@ client.on('ready', () => {
                   </div>
                   <p className="leading-snug">
                     Without a fixed <code className="font-mono font-semibold">SESSION_SECRET</code>{' '}
-                    in Vercel Project Settings → Environment Variables, serverless cold starts or
-                    parallel instances generate a new temporary key and expire your session within
-                    1–2 minutes.
+                    in your deployment environment variables, serverless cold starts or parallel
+                    instances generate a new temporary key and expire your session within 1–2
+                    minutes.
                   </p>
                   <button
                     type="button"
@@ -362,59 +545,170 @@ client.on('ready', () => {
 
             {/* Connect Live API Form */}
             <form onSubmit={handleConnect} className="space-y-4">
-              <div>
-                <label
-                  htmlFor="ld-region-select"
-                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
-                >
-                  LaunchDarkly Instance Region
-                </label>
-                <div className="grid grid-cols-2 gap-2" id="ld-region-select">
+              {/* One-tap LaunchDarkly Quick Setup */}
+              <div className="p-3 rounded-lg border border-[#405BFF]/25 bg-[#405BFF]/[0.04] dark:bg-[#405BFF]/10 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <Zap className="w-3.5 h-3.5 text-[#405BFF] dark:text-[#8CA0FF] shrink-0" />
+                    <span>Have a LaunchDarkly token?</span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                    {quickFillApplied
+                      ? `LaunchDarkly (${quickFillApplied.toUpperCase()}) config filled — just paste your token below and click Connect.`
+                      : 'Autofill all LaunchDarkly API settings in one tap, then paste your token.'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setSelectedRegion('us')}
-                    className={`px-3 py-2 rounded-lg border text-xs font-medium text-left transition-colors ${
-                      selectedRegion === 'us'
-                        ? 'border-[#405BFF] bg-[#405BFF]/8 text-[#405BFF] dark:text-[#8CA0FF]'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-                    }`}
+                    onClick={() => handleQuickFillLaunchDarkly('us')}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#405BFF] hover:bg-[#3249D6] text-white text-xs font-semibold transition-colors"
                   >
-                    <div>Commercial US</div>
-                    <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                      app.launchdarkly.com
-                    </div>
+                    {quickFillApplied === 'us' ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <Zap className="w-3.5 h-3.5" />
+                    )}
+                    <span>Fill LD Config (US)</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => setSelectedRegion('eu')}
-                    className={`px-3 py-2 rounded-lg border text-xs font-medium text-left transition-colors ${
-                      selectedRegion === 'eu'
-                        ? 'border-[#405BFF] bg-[#405BFF]/8 text-[#405BFF] dark:text-[#8CA0FF]'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-                    }`}
+                    onClick={() => handleQuickFillLaunchDarkly('eu')}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[#405BFF]/40 bg-white dark:bg-slate-900 hover:bg-[#405BFF]/8 text-[#405BFF] dark:text-[#8CA0FF] text-xs font-semibold transition-colors"
                   >
-                    <div>European Union (EU)</div>
-                    <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                      app.eu.launchdarkly.com
-                    </div>
+                    {quickFillApplied === 'eu' && <Check className="w-3.5 h-3.5" />}
+                    <span>EU</span>
                   </button>
                 </div>
               </div>
 
+              {/* Provider Preset Selector */}
               <div>
                 <label
-                  htmlFor="ld-api-token"
+                  htmlFor="provider-preset-grid"
                   className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
                 >
-                  Personal or Service Access Token
+                  Flag Management Provider
+                </label>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2" id="provider-preset-grid">
+                  {PROVIDER_PRESETS.map((preset) => {
+                    const active = selectedProviderId === preset.id;
+                    const isDefault = preset.id === DEFAULT_PROVIDER_ID;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => applyProviderPreset(preset.id)}
+                        className={`px-3 py-2 rounded-lg border text-left transition-colors ${
+                          active
+                            ? 'border-[#405BFF] bg-[#405BFF]/8 text-[#405BFF] dark:text-[#8CA0FF]'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-xs font-semibold leading-tight truncate">
+                            {preset.name}
+                          </span>
+                          {isDefault && (
+                            <span className="text-[9.5px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400 shrink-0">
+                              Default
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                          {preset.defaultBaseUrl ? formatHost(preset.defaultBaseUrl) : 'Custom HTTPS URL'}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  {activePreset.description}
+                </p>
+              </div>
+
+              {/* Optional Region Selector for multi-region presets */}
+              {activePreset.supportsRegions && (
+                <div>
+                  <label
+                    htmlFor="provider-region-select"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                  >
+                    Instance Region
+                  </label>
+                  <div className="grid grid-cols-2 gap-2" id="provider-region-select">
+                    <button
+                      type="button"
+                      onClick={() => applyRegionSelection('us')}
+                      className={`px-3 py-2 rounded-lg border text-xs font-medium text-left transition-colors ${
+                        selectedRegion === 'us'
+                          ? 'border-[#405BFF] bg-[#405BFF]/8 text-[#405BFF] dark:text-[#8CA0FF]'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <div>Commercial US</div>
+                      <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                        {formatHost(activePreset.defaultBaseUrl)}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyRegionSelection('eu')}
+                      className={`px-3 py-2 rounded-lg border text-xs font-medium text-left transition-colors ${
+                        selectedRegion === 'eu'
+                          ? 'border-[#405BFF] bg-[#405BFF]/8 text-[#405BFF] dark:text-[#8CA0FF]'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <div>European Union (EU)</div>
+                      <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                        {formatHost(activePreset.euBaseUrl || activePreset.defaultBaseUrl)}
+                      </div>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* API Base URL */}
+              <div>
+                <label
+                  htmlFor="provider-base-url"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                >
+                  API Base URL (HTTPS)
+                </label>
+                <div className="relative">
+                  <Globe className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="provider-base-url"
+                    type="url"
+                    required
+                    value={apiBaseUrlInput}
+                    onChange={(e) => setApiBaseUrlInput(e.target.value)}
+                    placeholder="https://api.your-flag-provider.com"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="w-full pl-9 pr-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#405BFF]"
+                  />
+                </div>
+              </div>
+
+              {/* API Key / Access Token */}
+              <div>
+                <label
+                  htmlFor="provider-api-token"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                >
+                  API Key or Access Token
                 </label>
                 <div className="relative">
                   <input
-                    id="ld-api-token"
+                    ref={tokenInputRef}
+                    id="provider-api-token"
                     type={showToken ? 'text' : 'password'}
                     value={tokenInput}
                     onChange={(e) => setTokenInput(e.target.value)}
-                    placeholder="api-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                    placeholder={activePreset.tokenPlaceholder}
                     autoComplete="off"
                     spellCheck={false}
                     className="w-full pl-3 pr-10 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#405BFF]"
@@ -423,14 +717,158 @@ client.on('ready', () => {
                     type="button"
                     onClick={() => setShowToken((s) => !s)}
                     className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-                    aria-label={showToken ? 'Hide token' : 'Show token'}
+                    aria-label={showToken ? 'Hide API key' : 'Show API key'}
                   >
                     {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
                 <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                  Create an Access Token under Account Settings → Authorization in LaunchDarkly.
+                  {activePreset.tokenHelpText}
                 </p>
+              </div>
+
+              {/* Collapsible Advanced Provider Settings */}
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvanced((v) => !v)}
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Advanced API settings</span>
+                    <span className="text-[10.5px] font-mono text-slate-400 dark:text-slate-500">
+                      {apiPathPrefixInput || '/'} · {authHeaderName} ({authScheme})
+                    </span>
+                  </span>
+                  {showAdvanced ? (
+                    <ChevronDown className="w-4 h-4 text-slate-400" />
+                  ) : (
+                    <ChevronRight className="w-4 h-4 text-slate-400" />
+                  )}
+                </button>
+
+                {showAdvanced && (
+                  <div className="px-3.5 pb-3.5 pt-1 space-y-3 border-t border-slate-200/80 dark:border-slate-800">
+                    {selectedProviderId === 'custom' && (
+                      <div>
+                        <label
+                          htmlFor="provider-display-name"
+                          className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
+                        >
+                          Provider Display Name
+                        </label>
+                        <input
+                          id="provider-display-name"
+                          type="text"
+                          value={providerNameInput}
+                          onChange={(e) => setProviderNameInput(e.target.value)}
+                          placeholder="My Flag Service"
+                          className="w-full px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-white"
+                        />
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label
+                          htmlFor="provider-path-prefix"
+                          className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
+                        >
+                          API Path Prefix
+                        </label>
+                        <input
+                          id="provider-path-prefix"
+                          type="text"
+                          value={apiPathPrefixInput}
+                          onChange={(e) => setApiPathPrefixInput(e.target.value)}
+                          placeholder="/api/v2"
+                          spellCheck={false}
+                          className="w-full px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-white"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="provider-auth-header"
+                          className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
+                        >
+                          Auth Header
+                        </label>
+                        <select
+                          id="provider-auth-header"
+                          value={authHeaderName}
+                          onChange={(e) => setAuthHeaderName(e.target.value as AuthHeaderName)}
+                          className="w-full px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-white"
+                        >
+                          {AUTH_HEADER_OPTIONS.map((header) => (
+                            <option key={header} value={header}>
+                              {header}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="provider-auth-scheme"
+                          className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
+                        >
+                          Auth Scheme
+                        </label>
+                        <select
+                          id="provider-auth-scheme"
+                          value={authScheme}
+                          onChange={(e) => setAuthScheme(e.target.value as AuthScheme)}
+                          className="w-full px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-white"
+                        >
+                          {AUTH_SCHEME_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label
+                          htmlFor="provider-version-header"
+                          className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
+                        >
+                          API Version Header (optional)
+                        </label>
+                        <input
+                          id="provider-version-header"
+                          type="text"
+                          value={apiVersionHeader}
+                          onChange={(e) => setApiVersionHeader(e.target.value)}
+                          placeholder="e.g. X-API-Version"
+                          spellCheck={false}
+                          className="w-full px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-white"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="provider-version-value"
+                          className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
+                        >
+                          API Version Value (optional)
+                        </label>
+                        <input
+                          id="provider-version-value"
+                          type="text"
+                          value={apiVersionValue}
+                          onChange={(e) => setApiVersionValue(e.target.value)}
+                          placeholder="e.g. 20240415"
+                          spellCheck={false}
+                          className="w-full px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-white"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Selectable Encrypted Cookie Expiry */}
@@ -490,10 +928,10 @@ client.on('ready', () => {
                 </button>
                 <button
                   type="submit"
-                  disabled={submitting || !tokenInput.trim()}
+                  disabled={submitting || !tokenInput.trim() || !apiBaseUrlInput.trim()}
                   className="px-4 py-2 rounded-lg bg-[#18181B] hover:bg-[#27272A] dark:bg-white dark:text-slate-900 disabled:opacity-50 text-white text-xs font-semibold transition-colors"
                 >
-                  {submitting ? 'Verifying token…' : 'Connect & verify'}
+                  {submitting ? 'Verifying API key…' : 'Connect & verify'}
                 </button>
               </div>
             </form>
@@ -503,7 +941,7 @@ client.on('ready', () => {
             {mode === 'sandbox' && (
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3 text-xs">
                 <span className="text-slate-600 dark:text-slate-300">
-                  Viewing sandbox environment keys. Connect a live LaunchDarkly API token to load your production SDK keys.
+                  Viewing sandbox environment keys. Connect a live provider API key to load your production SDK keys.
                 </span>
                 <button
                   type="button"
@@ -596,13 +1034,14 @@ client.on('ready', () => {
 
             {/* Quickstart Code Snippet */}
             <div className="space-y-2">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="inline-flex p-0.5 rounded-md bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
                   {(
                     [
                       ['react', 'React'],
                       ['js', 'JavaScript'],
                       ['node', 'Node.js'],
+                      ['rest', 'REST API'],
                     ] as [SdkLang, string][]
                   ).map(([lang, label]) => (
                     <button

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, KeyRound, RefreshCw, WifiOff } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { ApiHealthStatus } from '../types/launchdarkly';
+import { getProviderDisplayHost } from '../config/providers';
+import type { ApiHealthStatus } from '../types/featureFlags';
 
 const MAX_LATENCY_WINDOW = 5;
 
@@ -63,26 +64,26 @@ const STATUS_META: Record<
   checking: {
     shortLabel: 'Checking API',
     compactLabel: 'API',
-    headline: 'Checking LaunchDarkly API',
+    headline: 'Checking Provider API',
     dotClass: 'bg-slate-400 dark:bg-slate-500',
     textClass: 'text-slate-600 dark:text-slate-300',
   },
   operational: {
     shortLabel: 'API Online',
     compactLabel: 'Online',
-    headline: 'LaunchDarkly API Operational',
+    headline: 'Provider API Operational',
     dotClass: 'bg-[#16A34A]',
     textClass: 'text-slate-700 dark:text-slate-200',
   },
   degraded: {
     shortLabel: 'API Degraded',
     compactLabel: 'Slow',
-    headline: 'LaunchDarkly API Degraded',
+    headline: 'Provider API Degraded',
     dotClass: 'bg-[#D97706]',
     textClass: 'text-amber-700 dark:text-amber-300',
   },
   unauthorized: {
-    shortLabel: 'Token Rejected',
+    shortLabel: 'Key Rejected',
     compactLabel: 'Auth',
     headline: 'API Reachable · Auth Error',
     dotClass: 'bg-[#D97706]',
@@ -91,7 +92,7 @@ const STATUS_META: Record<
   unreachable: {
     shortLabel: 'API Offline',
     compactLabel: 'Offline',
-    headline: 'LaunchDarkly API Unreachable',
+    headline: 'Provider API Unreachable',
     dotClass: 'bg-[#DC2626]',
     textClass: 'text-rose-700 dark:text-rose-300',
   },
@@ -104,7 +105,7 @@ interface ApiStatusIndicatorProps {
 export function ApiStatusIndicator({ compact = false }: ApiStatusIndicatorProps) {
   const {
     mode,
-    region,
+    providerConfig,
     recentApiLatencies,
     apiHealth: health,
     apiHealthChecking: checking,
@@ -178,15 +179,26 @@ export function ApiStatusIndicator({ compact = false }: ApiStatusIndicatorProps)
       : 'checking';
 
   const meta = STATUS_META[effectiveStatus] ?? STATUS_META.checking;
-  const headline = browserOffline ? 'Browser Offline' : meta.headline;
+  const activeProviderName = health?.providerName || providerConfig.providerName || 'Provider';
+  const headline = browserOffline
+    ? 'Browser Offline'
+    : effectiveStatus === 'operational'
+      ? `${activeProviderName} Operational`
+      : effectiveStatus === 'degraded'
+        ? `${activeProviderName} Degraded`
+        : effectiveStatus === 'unreachable'
+          ? `${activeProviderName} Unreachable`
+          : effectiveStatus === 'checking'
+            ? `Checking ${activeProviderName}`
+            : meta.headline;
   const avgTierMeta = latencyStats.tier ? getLatencyTierMeta(latencyStats.tier) : null;
-  const displayHost =
-    health?.host || (region === 'eu' ? 'app.eu.launchdarkly.com' : 'app.launchdarkly.com');
+  const displayHost = health?.host || getProviderDisplayHost(providerConfig);
   const displayEndpoint =
-    health?.endpoint || (mode === 'live' ? '/api/v2/caller-identity' : '/api/v2/public-ip-list');
+    health?.endpoint ||
+    `${providerConfig.apiPathPrefix || '/api/v2'}${mode === 'live' ? '/projects' : '/public-ip-list'}`;
   const displayMessage = browserOffline
     ? 'Your browser appears to be offline. Health checks will resume automatically once network access returns.'
-    : health?.message || 'Verifying connectivity to LaunchDarkly REST API v2…';
+    : health?.message || `Verifying connectivity to ${activeProviderName}…`;
 
   const triggerAvgColor =
     latencyStats.tier === 'slow'
@@ -207,7 +219,7 @@ export function ApiStatusIndicator({ compact = false }: ApiStatusIndicatorProps)
         onClick={() => setPopoverOpen((prev) => !prev)}
         aria-expanded={popoverOpen}
         aria-haspopup="dialog"
-        aria-label={`LaunchDarkly REST API status: ${meta.shortLabel}. ${latencySummaryTitle}`}
+        aria-label={`${activeProviderName} API status: ${meta.shortLabel}. ${latencySummaryTitle}`}
         title={`${headline} (${displayHost}) · ${latencySummaryTitle}`}
         className={
           compact
@@ -248,7 +260,7 @@ export function ApiStatusIndicator({ compact = false }: ApiStatusIndicatorProps)
       {popoverOpen && (
         <div
           role="dialog"
-          aria-label="LaunchDarkly REST API connectivity and latency details"
+          aria-label="Provider REST API connectivity and latency details"
           className="absolute right-0 mt-2 w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-lg z-40 p-4 text-left"
         >
           <div className="flex items-start gap-2.5">
@@ -299,7 +311,7 @@ export function ApiStatusIndicator({ compact = false }: ApiStatusIndicatorProps)
               </dd>
             </div>
             <div className="flex items-center justify-between gap-3">
-              <dt className="text-slate-500 dark:text-slate-400">Region host</dt>
+              <dt className="text-slate-500 dark:text-slate-400">Provider host</dt>
               <dd className="font-mono text-[11px] text-slate-800 dark:text-slate-200 truncate">
                 {displayHost}
               </dd>

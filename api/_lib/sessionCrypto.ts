@@ -1,27 +1,41 @@
 import { Buffer } from 'node:buffer';
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+  buildDefaultServerProviderConfig,
+  buildProviderAuthHeaders,
+  getServerProviderPreset,
+  validateProviderBaseUrlSync,
+  validateProviderConfigInput,
+  verifyPublicProviderHost,
+  type ApiRegion,
+  type ServerProviderConfig,
+} from './providers.js';
 
-export type LDRegion = 'us' | 'eu';
+export type { ApiRegion, ServerProviderConfig };
 export type SessionDurationDays = 0 | 1 | 7 | 30;
 export type ExtendDurationDays = 1 | 7 | 30;
 
-export const ALLOWED_LD_ORIGINS: Record<LDRegion, string> = {
-  us: 'https://app.launchdarkly.com',
-  eu: 'https://app.eu.launchdarkly.com',
-};
+export const SECURE_SESSION_COOKIE_NAME = '__Secure-ft_console_session';
+export const DEV_SESSION_COOKIE_NAME = 'ft_console_session';
+const LEGACY_SECURE_COOKIE_NAME = '__Secure-ld_console_session';
+const LEGACY_DEV_COOKIE_NAME = 'ld_console_session';
 
-export const SECURE_SESSION_COOKIE_NAME = '__Secure-ld_console_session';
-export const DEV_SESSION_COOKIE_NAME = 'ld_console_session';
 export const CLIENT_CSRF_HEADER = 'x-requested-with';
-export const CLIENT_CSRF_VALUE = 'ld-console';
-export const CLIENT_CONTEXT_HEADER = 'x-ld-context';
-export const SEALED_SESSION_HEADER = 'x-ld-session';
-export const SESSION_REFRESH_HEADER = 'x-ld-session-refresh';
-export const SESSION_EXPIRES_AT_HEADER = 'x-ld-session-expires-at';
+export const CLIENT_CSRF_VALUE = 'ft-console';
+const ALLOWED_CSRF_VALUES = new Set(['ft-console', 'ld-console']);
 
-const COOKIE_VERSION = 'v2';
-const HKDF_SALT = Buffer.from('opentoggle:ld-console-session:hkdf-salt:v2', 'utf8');
+export const CLIENT_CONTEXT_HEADER = 'x-ft-context';
+const LEGACY_CLIENT_CONTEXT_HEADER = 'x-ld-context';
+export const SEALED_SESSION_HEADER = 'x-ft-session';
+const LEGACY_SEALED_SESSION_HEADER = 'x-ld-session';
+export const SESSION_REFRESH_HEADER = 'x-ft-session-refresh';
+export const SESSION_EXPIRES_AT_HEADER = 'x-ft-session-expires-at';
+
+const COOKIE_VERSION = 'v3';
+const LEGACY_COOKIE_VERSION = 'v2';
+const HKDF_SALT = Buffer.from('opentoggle:ft-console-session:hkdf-salt:v3', 'utf8');
+const LEGACY_HKDF_SALT = Buffer.from('opentoggle:ld-console-session:hkdf-salt:v2', 'utf8');
 const KID_REGEX = /^[a-zA-Z0-9_-]{1,24}$/;
 const EXP_REGEX = /^\d{10,16}$/;
 
@@ -42,9 +56,10 @@ const MAX_RATE_LIMIT_IPS = 2000;
 const sessionPostHits = new Map<string, number[]>();
 
 export interface SealedSessionPayload {
-  v: 2;
+  v: 3;
   apiKey: string;
-  region: LDRegion;
+  region: ApiRegion;
+  provider: ServerProviderConfig;
   iat: number;
   exp: number;
   idleExp: number;
@@ -83,27 +98,37 @@ function sanitizeKid(raw: string | undefined, fallback: string): string {
   return cleaned || fallback;
 }
 
-function deriveHkdfKey(secret: string, kid: string): Buffer {
-  const cacheKey = `${kid}:${secret.length}:${crypto.createHash('sha256').update(secret).digest('hex').slice(0, 16)}`;
+function deriveHkdfKey(secret: string, kid: string, version: 'v3' | 'v2' = COOKIE_VERSION): Buffer {
+  const cacheKey = `${version}:${kid}:${secret.length}:${crypto.createHash('sha256').update(secret).digest('hex').slice(0, 16)}`;
   const cached = derivedKeyCache.get(cacheKey);
   if (cached) return cached;
 
-  const info = Buffer.from(`ld-console-session:${COOKIE_VERSION}:aes-256-gcm:${kid}`, 'utf8');
-  const derived = Buffer.from(
-    crypto.hkdfSync('sha256', Buffer.from(secret, 'utf8'), HKDF_SALT, info, 32)
+  const salt = version === LEGACY_COOKIE_VERSION ? LEGACY_HKDF_SALT : HKDF_SALT;
+  const info = Buffer.from(
+    version === LEGACY_COOKIE_VERSION
+      ? `ld-console-session:${LEGACY_COOKIE_VERSION}:aes-256-gcm:${kid}`
+      : `ft-console-session:${COOKIE_VERSION}:aes-256-gcm:${kid}`,
+    'utf8'
   );
-  if (derivedKeyCache.size >= 16) {
+  const derived = Buffer.from(
+    crypto.hkdfSync('sha256', Buffer.from(secret, 'utf8'), salt, info, 32)
+  );
+  if (derivedKeyCache.size >= 32) {
     derivedKeyCache.clear();
   }
   derivedKeyCache.set(cacheKey, derived);
   return derived;
 }
 
-function getPrimaryKeyMaterial(): { kid: string; key: Buffer; persistent: boolean } {
+function getPrimaryKeyMaterial(version: 'v3' | 'v2' = COOKIE_VERSION): {
+  kid: string;
+  key: Buffer;
+  persistent: boolean;
+} {
   const envSecret = process.env.SESSION_SECRET?.trim();
   if (envSecret && envSecret.length > 0) {
     const kid = sanitizeKid(process.env.SESSION_SECRET_KID, 'k1');
-    return { kid, key: deriveHkdfKey(envSecret, kid), persistent: envSecret.length >= 16 };
+    return { kid, key: deriveHkdfKey(envSecret, kid, version), persistent: envSecret.length >= 16 };
   }
   if (!ephemeralFallbackKey) {
     ephemeralFallbackKey = crypto.randomBytes(32);
@@ -111,18 +136,21 @@ function getPrimaryKeyMaterial(): { kid: string; key: Buffer; persistent: boolea
   return { kid: 'ephemeral', key: ephemeralFallbackKey, persistent: false };
 }
 
-function getVerificationCandidates(cookieKid: string): Array<{ key: Buffer; isPrevious: boolean }> {
+function getVerificationCandidates(
+  cookieKid: string,
+  version: 'v3' | 'v2'
+): Array<{ key: Buffer; isPrevious: boolean }> {
   const candidates: Array<{ key: Buffer; isPrevious: boolean }> = [];
-  const primary = getPrimaryKeyMaterial();
+  const primary = getPrimaryKeyMaterial(version);
   if (cookieKid === primary.kid) {
-    candidates.push({ key: primary.key, isPrevious: false });
+    candidates.push({ key: primary.key, isPrevious: version === LEGACY_COOKIE_VERSION });
   }
 
   const prevSecret = process.env.SESSION_SECRET_PREVIOUS?.trim();
   if (prevSecret && prevSecret.length > 0) {
     const explicitPrevKid = process.env.SESSION_SECRET_PREVIOUS_KID?.trim();
     if (!explicitPrevKid || sanitizeKid(explicitPrevKid, 'k0') === cookieKid) {
-      candidates.push({ key: deriveHkdfKey(prevSecret, cookieKid), isPrevious: true });
+      candidates.push({ key: deriveHkdfKey(prevSecret, cookieKid, version), isPrevious: true });
     }
   }
 
@@ -136,8 +164,9 @@ export function isPersistentSecretConfigured(): boolean {
 
 export function sanitizeErrorMessage(raw: string): string {
   return raw
+    .replace(/(?:api|ser|pat|sk|secret)_[a-zA-Z0-9_-]{6,}/gi, '[REDACTED_TOKEN]')
     .replace(/api-[a-zA-Z0-9_-]{6,}/gi, '[REDACTED_TOKEN]')
-    .replace(/Bearer\s+[a-zA-Z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/(?:Bearer|Token|Api-Key)\s+[a-zA-Z0-9._~+/=-]+/gi, '[REDACTED_AUTH]')
     .replace(/Authorization\s*[:=]\s*[^\s,;]+/gi, 'Authorization: [REDACTED]')
     .slice(0, 240);
 }
@@ -161,13 +190,15 @@ export function parseExtendDurationDays(raw: unknown): ExtendDurationDays | null
   return null;
 }
 
-export function computeEffectiveExpiry(payload: Pick<SealedSessionPayload, 'exp' | 'idleExp' | 'maxExp'>): number {
+export function computeEffectiveExpiry(
+  payload: Pick<SealedSessionPayload, 'exp' | 'idleExp' | 'maxExp'>
+): number {
   return Math.min(payload.exp, payload.idleExp, payload.maxExp);
 }
 
 export function createSessionPayload(
   apiKey: string,
-  region: LDRegion,
+  provider: ServerProviderConfig,
   rememberDays: SessionDurationDays,
   now = Date.now()
 ): SealedSessionPayload {
@@ -179,9 +210,10 @@ export function createSessionPayload(
   const exp = Math.min(requestedExp, maxExp);
   const idleExp = Math.min(now + IDLE_TIMEOUT_MS, maxExp);
   return {
-    v: 2,
+    v: 3,
     apiKey: apiKey.trim(),
-    region,
+    region: provider.region,
+    provider,
     iat: now,
     exp,
     idleExp,
@@ -191,7 +223,10 @@ export function createSessionPayload(
   };
 }
 
-export function shouldRefreshSessionCookie(readResult: ReadSessionResult, now = Date.now()): boolean {
+export function shouldRefreshSessionCookie(
+  readResult: ReadSessionResult,
+  now = Date.now()
+): boolean {
   const session = readResult.session;
   if (!session) return false;
   if (readResult.rotatedKey || readResult.legacyCookieName) return true;
@@ -202,7 +237,10 @@ export function shouldRefreshSessionCookie(readResult: ReadSessionResult, now = 
   return nextEffective > currentEffective;
 }
 
-export function buildRefreshedPayload(session: SealedSessionPayload, now = Date.now()): SealedSessionPayload {
+export function buildRefreshedPayload(
+  session: SealedSessionPayload,
+  now = Date.now()
+): SealedSessionPayload {
   return {
     ...session,
     idleExp: Math.min(now + IDLE_TIMEOUT_MS, session.maxExp),
@@ -218,16 +256,17 @@ export function isValidApiKeyFormat(value: unknown): value is string {
   return true;
 }
 
-function buildAad(kid: string, effectiveExp: number): Buffer {
-  return Buffer.from(`ld_session:${COOKIE_VERSION}:${kid}:${effectiveExp}`, 'utf8');
+function buildAad(kid: string, effectiveExp: number, version: 'v3' | 'v2' = COOKIE_VERSION): Buffer {
+  const prefix = version === LEGACY_COOKIE_VERSION ? 'ld_session' : 'ft_session';
+  return Buffer.from(`${prefix}:${version}:${kid}:${effectiveExp}`, 'utf8');
 }
 
 export function sealSession(payload: SealedSessionPayload): string {
-  const { kid, key } = getPrimaryKeyMaterial();
+  const { kid, key } = getPrimaryKeyMaterial(COOKIE_VERSION);
   const effectiveExp = computeEffectiveExpiry(payload);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  cipher.setAAD(buildAad(kid, effectiveExp));
+  cipher.setAAD(buildAad(kid, effectiveExp, COOKIE_VERSION));
 
   const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
   const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
@@ -248,7 +287,10 @@ export function unsealSession(
 ): { payload: SealedSessionPayload; rotatedKey: boolean } | null {
   if (!sealedValue || sealedValue.length > 4096) return null;
   const parts = sealedValue.split('.');
-  if (parts.length !== 6 || parts[0] !== COOKIE_VERSION) return null;
+  if (parts.length !== 6) return null;
+
+  const version = parts[0];
+  if (version !== COOKIE_VERSION && version !== LEGACY_COOKIE_VERSION) return null;
 
   const [, kid, outerExpStr, ivB64, tagB64, cipherB64] = parts;
   if (!KID_REGEX.test(kid) || !EXP_REGEX.test(outerExpStr)) return null;
@@ -273,8 +315,8 @@ export function unsealSession(
     return null;
   }
 
-  const aad = buildAad(kid, outerExp);
-  const candidates = getVerificationCandidates(kid);
+  const aad = buildAad(kid, outerExp, version);
+  const candidates = getVerificationCandidates(kid, version);
 
   for (const candidate of candidates) {
     try {
@@ -283,12 +325,14 @@ export function unsealSession(
       decipher.setAuthTag(authTag);
 
       const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-      const parsed = JSON.parse(decrypted) as Partial<SealedSessionPayload>;
+      const parsed = JSON.parse(decrypted) as Omit<Partial<SealedSessionPayload>, 'v'> & {
+        v?: number;
+      };
 
+      const expectedNumericVersion = version === LEGACY_COOKIE_VERSION ? 2 : 3;
       if (
-        parsed.v !== 2 ||
+        parsed.v !== expectedNumericVersion ||
         !isValidApiKeyFormat(parsed.apiKey) ||
-        (parsed.region !== 'us' && parsed.region !== 'eu') ||
         typeof parsed.iat !== 'number' ||
         typeof parsed.exp !== 'number' ||
         typeof parsed.idleExp !== 'number' ||
@@ -314,11 +358,23 @@ export function unsealSession(
         return null;
       }
 
+      // Hydrate or validate embedded provider config
+      let provider: ServerProviderConfig;
+      if (parsed.v === 3 && parsed.provider && typeof parsed.provider === 'object') {
+        const validated = validateProviderConfigInput(parsed.provider);
+        if (!validated.ok) return null;
+        provider = validated.config;
+      } else {
+        const legacyRegion: ApiRegion = parsed.region === 'eu' ? 'eu' : 'us';
+        provider = buildDefaultServerProviderConfig('rest-v2', legacyRegion);
+      }
+
       return {
         payload: {
-          v: 2,
+          v: 3,
           apiKey: parsed.apiKey.trim(),
-          region: parsed.region,
+          region: provider.region,
+          provider,
           iat: parsed.iat,
           exp: parsed.exp,
           idleExp: parsed.idleExp,
@@ -329,7 +385,7 @@ export function unsealSession(
               : parsed.iat,
           rememberDays: normalizeDurationDays(parsed.rememberDays),
         },
-        rotatedKey: candidate.isPrevious,
+        rotatedKey: candidate.isPrevious || parsed.v === 2,
       };
     } catch {
       // Try next candidate key if rotation is in progress
@@ -382,9 +438,6 @@ export function isHttpsRequest(req: IncomingMessage): boolean {
 }
 
 export function isEmbeddedPreviewRequest(req: IncomingMessage): boolean {
-  // Never allow client-supplied headers to downgrade production cookies or leak sealed blobs.
-  // Embedded iframe mode (SameSite=None; Partitioned + sealed fallback) is permitted ONLY on
-  // recognized preview hosts or when explicitly opted in via server env ALLOW_EMBEDDED_IFRAME=true.
   const host = (getHeader(req, 'x-forwarded-host') || getHeader(req, 'host') || '')
     .split(',')[0]
     .trim()
@@ -397,7 +450,13 @@ export function isEmbeddedPreviewRequest(req: IncomingMessage): boolean {
   if (process.env.ALLOW_EMBEDDED_IFRAME === 'true') {
     const secFetchDest = (getHeader(req, 'sec-fetch-dest') || '').trim().toLowerCase();
     const secFetchSite = (getHeader(req, 'sec-fetch-site') || '').trim().toLowerCase();
-    const clientContext = (getHeader(req, CLIENT_CONTEXT_HEADER) || '').trim().toLowerCase();
+    const clientContext = (
+      getHeader(req, CLIENT_CONTEXT_HEADER) ||
+      getHeader(req, LEGACY_CLIENT_CONTEXT_HEADER) ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
     return (
       secFetchDest === 'iframe' ||
       secFetchDest === 'frame' ||
@@ -411,7 +470,10 @@ export function isEmbeddedPreviewRequest(req: IncomingMessage): boolean {
 
 function isEphemeralCookieValue(raw: string | null | undefined): boolean {
   if (!raw) return false;
-  return raw.startsWith(`${COOKIE_VERSION}.ephemeral.`);
+  return (
+    raw.startsWith(`${COOKIE_VERSION}.ephemeral.`) ||
+    raw.startsWith(`${LEGACY_COOKIE_VERSION}.ephemeral.`)
+  );
 }
 
 export function readSessionFromRequest(req: IncomingMessage): ReadSessionResult {
@@ -419,46 +481,39 @@ export function readSessionFromRequest(req: IncomingMessage): ReadSessionResult 
   const isHttps = isHttpsRequest(req);
   const isEmbedded = isEmbeddedPreviewRequest(req);
 
-  const secureRaw = parseCookieValue(cookieHeader, SECURE_SESSION_COOKIE_NAME);
-  if (secureRaw) {
-    const result = unsealSession(secureRaw);
-    if (result) {
-      return {
-        session: result.payload,
-        hadCookie: true,
-        fromCookie: true,
-        sealedToken: secureRaw,
-        rotatedKey: result.rotatedKey,
-        legacyCookieName: false,
-        ephemeralMismatch: false,
-      };
-    }
-  }
+  const candidates: Array<{ raw: string | null; legacy: boolean }> = [
+    { raw: parseCookieValue(cookieHeader, SECURE_SESSION_COOKIE_NAME), legacy: false },
+    { raw: parseCookieValue(cookieHeader, DEV_SESSION_COOKIE_NAME), legacy: isHttps },
+    { raw: parseCookieValue(cookieHeader, LEGACY_SECURE_COOKIE_NAME), legacy: true },
+    { raw: parseCookieValue(cookieHeader, LEGACY_DEV_COOKIE_NAME), legacy: true },
+  ];
 
-  const devRaw = parseCookieValue(cookieHeader, DEV_SESSION_COOKIE_NAME);
-  if (devRaw) {
-    const result = unsealSession(devRaw);
+  for (const item of candidates) {
+    if (!item.raw) continue;
+    const result = unsealSession(item.raw);
     if (result) {
       return {
         session: result.payload,
         hadCookie: true,
         fromCookie: true,
-        sealedToken: devRaw,
+        sealedToken: item.raw,
         rotatedKey: result.rotatedKey,
-        legacyCookieName: isHttps,
+        legacyCookieName: item.legacy,
         ephemeralMismatch: false,
       };
     }
   }
 
   // Fallback for strict cookie-blocking embedded preview iframes ONLY (never accepted on production)
-  const headerRaw = isEmbedded ? getHeader(req, SEALED_SESSION_HEADER)?.trim() : undefined;
+  const headerRaw = isEmbedded
+    ? (getHeader(req, SEALED_SESSION_HEADER) || getHeader(req, LEGACY_SEALED_SESSION_HEADER))?.trim()
+    : undefined;
   if (headerRaw) {
     const result = unsealSession(headerRaw);
     if (result) {
       return {
         session: result.payload,
-        hadCookie: Boolean(secureRaw || devRaw),
+        hadCookie: candidates.some((c) => Boolean(c.raw)),
         fromCookie: false,
         sealedToken: headerRaw,
         rotatedKey: result.rotatedKey,
@@ -470,13 +525,11 @@ export function readSessionFromRequest(req: IncomingMessage): ReadSessionResult 
 
   const ephemeralMismatch =
     !isPersistentSecretConfigured() &&
-    (isEphemeralCookieValue(secureRaw) ||
-      isEphemeralCookieValue(devRaw) ||
-      isEphemeralCookieValue(headerRaw));
+    (candidates.some((c) => isEphemeralCookieValue(c.raw)) || isEphemeralCookieValue(headerRaw));
 
   return {
     session: null,
-    hadCookie: Boolean(secureRaw || devRaw || headerRaw),
+    hadCookie: candidates.some((c) => Boolean(c.raw)) || Boolean(headerRaw),
     fromCookie: false,
     sealedToken: null,
     rotatedKey: false,
@@ -495,7 +548,10 @@ export function buildSetSessionCookieHeader(
   const attrs = [`${cookieName}=${sealedToken}`, 'Path=/', 'HttpOnly'];
 
   if (payload.rememberDays > 0) {
-    const remainingSec = Math.max(1, Math.floor((computeEffectiveExpiry(payload) - Date.now()) / 1000));
+    const remainingSec = Math.max(
+      1,
+      Math.floor((computeEffectiveExpiry(payload) - Date.now()) / 1000)
+    );
     attrs.push(`Max-Age=${remainingSec}`);
   }
 
@@ -514,40 +570,51 @@ export function buildSetSessionCookieHeader(
 
 export function buildClearSessionCookieHeaders(isHttps: boolean, isEmbedded: boolean): string[] {
   const headers: string[] = [];
+  const allSecureNames = [SECURE_SESSION_COOKIE_NAME, LEGACY_SECURE_COOKIE_NAME];
+  const allDevNames = [DEV_SESSION_COOKIE_NAME, LEGACY_DEV_COOKIE_NAME];
+
   if (isHttps) {
     const suffixes = isEmbedded
       ? ['Secure; SameSite=None; Partitioned', 'Secure; SameSite=Lax']
       : ['Secure; SameSite=Lax', 'Secure; SameSite=None; Partitioned'];
     for (const suffix of suffixes) {
-      headers.push(
-        `${SECURE_SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; ${suffix}`
-      );
-      headers.push(
-        `${DEV_SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; ${suffix}`
-      );
-      headers.push(
-        `${DEV_SESSION_COOKIE_NAME}=; Path=/api; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; ${suffix}`
-      );
+      for (const name of allSecureNames) {
+        headers.push(
+          `${name}=; Path=/; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; ${suffix}`
+        );
+      }
+      for (const name of allDevNames) {
+        headers.push(
+          `${name}=; Path=/; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; ${suffix}`
+        );
+        headers.push(
+          `${name}=; Path=/api; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; ${suffix}`
+        );
+      }
     }
   } else {
-    headers.push(
-      `${DEV_SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax`
-    );
-    headers.push(
-      `${DEV_SESSION_COOKIE_NAME}=; Path=/api; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax`
-    );
+    for (const name of allDevNames) {
+      headers.push(
+        `${name}=; Path=/; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax`
+      );
+      headers.push(
+        `${name}=; Path=/api; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax`
+      );
+    }
   }
   return headers;
 }
 
 /**
- * Verifies cross-site request protections for cookie-authenticated state-changing endpoints:
- * 1) Requires custom client header `X-Requested-With: ld-console`
+ * Verifies cross-site request protections for cookie-authenticated endpoints:
+ * 1) Requires custom client header `X-Requested-With: ft-console`
  * 2) When `Origin` is present, enforces exact host match against `X-Forwarded-Host` or `Host`
  */
-export function verifySameOriginRequest(req: IncomingMessage): { ok: true } | { ok: false; message: string } {
+export function verifySameOriginRequest(
+  req: IncomingMessage
+): { ok: true } | { ok: false; message: string } {
   const requestedWith = (getHeader(req, CLIENT_CSRF_HEADER) || '').trim().toLowerCase();
-  if (requestedWith !== CLIENT_CSRF_VALUE) {
+  if (!ALLOWED_CSRF_VALUES.has(requestedWith)) {
     return {
       ok: false,
       message: 'Missing required client verification header.',
@@ -580,18 +647,20 @@ export function verifySameOriginRequest(req: IncomingMessage): { ok: true } | { 
 }
 
 /**
- * Strict LaunchDarkly REST API v2 method + path allowlist to prevent SSRF or open-proxy abuse.
- * Only routes required by the LaunchDarkly Feature Management Console are permitted.
+ * Strict provider REST API method + path allowlist to prevent SSRF or open-proxy abuse.
+ * Covers standard feature toggle resources (projects, environments, flags/features, segments, contexts, audit logs).
  */
 const SEG = '[^/?#\\\\]+';
-const ALLOWED_LD_ROUTES: Array<{ methods: Set<string>; pattern: RegExp }> = [
+const ALLOWED_PROVIDER_ROUTES: Array<{ methods: Set<string>; pattern: RegExp }> = [
   { methods: new Set(['GET']), pattern: /^\/caller-identity$/ },
+  { methods: new Set(['GET']), pattern: /^\/workspaces$/ },
+  { methods: new Set(['GET']), pattern: /^\/organisations$/ },
   { methods: new Set(['GET']), pattern: new RegExp(`^/members/${SEG}$`) },
   { methods: new Set(['GET', 'POST']), pattern: /^\/projects$/ },
-  { methods: new Set(['PATCH', 'DELETE']), pattern: new RegExp(`^/projects/${SEG}$`) },
+  { methods: new Set(['GET', 'PATCH', 'DELETE']), pattern: new RegExp(`^/projects/${SEG}$`) },
   { methods: new Set(['GET', 'POST']), pattern: new RegExp(`^/projects/${SEG}/environments$`) },
   {
-    methods: new Set(['PATCH', 'DELETE']),
+    methods: new Set(['GET', 'PATCH', 'DELETE']),
     pattern: new RegExp(`^/projects/${SEG}/environments/${SEG}$`),
   },
   {
@@ -602,11 +671,15 @@ const ALLOWED_LD_ROUTES: Array<{ methods: Set<string>; pattern: RegExp }> = [
     methods: new Set(['POST']),
     pattern: new RegExp(`^/projects/${SEG}/environments/${SEG}/contexts/search$`),
   },
+  { methods: new Set(['GET', 'POST']), pattern: /^\/features$/ },
+  { methods: new Set(['GET', 'PATCH', 'PUT', 'DELETE']), pattern: new RegExp(`^/features/${SEG}$`) },
+  { methods: new Set(['GET', 'POST']), pattern: new RegExp(`^/projects/${SEG}/features$`) },
+  { methods: new Set(['GET', 'PATCH', 'PUT', 'DELETE']), pattern: new RegExp(`^/projects/${SEG}/features/${SEG}$`) },
   { methods: new Set(['GET', 'POST']), pattern: new RegExp(`^/flags/${SEG}$`) },
-  { methods: new Set(['GET', 'PATCH', 'DELETE']), pattern: new RegExp(`^/flags/${SEG}/${SEG}$`) },
+  { methods: new Set(['GET', 'PATCH', 'PUT', 'DELETE']), pattern: new RegExp(`^/flags/${SEG}/${SEG}$`) },
   { methods: new Set(['GET', 'POST']), pattern: new RegExp(`^/segments/${SEG}/${SEG}$`) },
   {
-    methods: new Set(['PATCH', 'DELETE']),
+    methods: new Set(['PATCH', 'PUT', 'DELETE']),
     pattern: new RegExp(`^/segments/${SEG}/${SEG}/${SEG}$`),
   },
   { methods: new Set(['GET', 'POST']), pattern: /^\/auditlog$/ },
@@ -624,13 +697,13 @@ export function isUnsafeProxyPath(pathValue: string): boolean {
   );
 }
 
-export function isAllowedLaunchDarklyPath(method: string, normalizedPath: string): boolean {
+export function isAllowedProviderPath(method: string, normalizedPath: string): boolean {
   const upperMethod = method.toUpperCase();
   const cleanPath =
     normalizedPath.length > 1 && normalizedPath.endsWith('/')
       ? normalizedPath.slice(0, -1)
       : normalizedPath;
-  return ALLOWED_LD_ROUTES.some(
+  return ALLOWED_PROVIDER_ROUTES.some(
     (route) => route.methods.has(upperMethod) && route.pattern.test(cleanPath)
   );
 }
@@ -638,7 +711,7 @@ export function isAllowedLaunchDarklyPath(method: string, normalizedPath: string
 const SEGMENTS_LIST_PATTERN = new RegExp(`^/segments/${SEG}/${SEG}$`);
 export const SEGMENTS_MAX_LIMIT = 50;
 
-export function clampLaunchDarklyQueryParams(
+export function clampProviderQueryParams(
   method: string,
   normalizedPath: string,
   searchParams: URLSearchParams
@@ -665,7 +738,6 @@ export function clampLaunchDarklyQueryParams(
 }
 
 export function getClientIp(req: IncomingMessage): string {
-  // Prefer authoritative platform edge headers over spoofable leftmost X-Forwarded-For
   const vercelXff = getHeader(req, 'x-vercel-forwarded-for');
   if (vercelXff) {
     const first = vercelXff.split(',')[0].trim();
@@ -696,7 +768,10 @@ export function checkSessionPostRateLimit(
   const existing = (sessionPostHits.get(ip) || []).filter((ts) => ts > cutoff);
   if (existing.length >= SESSION_POST_MAX_ATTEMPTS) {
     const oldestInWindow = existing[0];
-    const retryAfterSec = Math.max(1, Math.ceil((oldestInWindow + SESSION_POST_WINDOW_MS - now) / 1000));
+    const retryAfterSec = Math.max(
+      1,
+      Math.ceil((oldestInWindow + SESSION_POST_WINDOW_MS - now) / 1000)
+    );
     sessionPostHits.set(ip, existing);
     return { allowed: false, retryAfterSec };
   }
@@ -704,7 +779,6 @@ export function checkSessionPostRateLimit(
   existing.push(now);
   sessionPostHits.set(ip, existing);
 
-  // Periodically prune expired buckets to bound memory usage
   if (sessionPostHits.size > MAX_RATE_LIMIT_IPS) {
     for (const [key, timestamps] of sessionPostHits) {
       const fresh = timestamps.filter((ts) => ts > cutoff);
@@ -768,107 +842,124 @@ export class UpstreamVerifyError extends Error {
   }
 }
 
-export async function verifyLaunchDarklyToken(
+export async function verifyProviderCredentials(
   apiKey: string,
-  region: LDRegion
+  provider: ServerProviderConfig
 ): Promise<VerifiedCallerIdentity> {
-  const baseOrigin = ALLOWED_LD_ORIGINS[region];
-  const headers: Record<string, string> = {
-    Authorization: apiKey,
-    Accept: 'application/json',
-    'LD-API-Version': '20240415',
-  };
+  const urlCheck = validateProviderBaseUrlSync(provider.apiBaseUrl);
+  if (!urlCheck.ok) {
+    throw new UpstreamVerifyError(urlCheck.message, 400, 'invalid_provider_url');
+  }
 
-  const identityRes = await fetch(`${baseOrigin}/api/v2/caller-identity`, {
+  const dnsCheck = await verifyPublicProviderHost(urlCheck.hostname);
+  if (!dnsCheck.ok) {
+    throw new UpstreamVerifyError(dnsCheck.message, 400, 'blocked_provider_host');
+  }
+
+  const preset = getServerProviderPreset(provider.providerId);
+  const headers = buildProviderAuthHeaders(provider, apiKey);
+  const basePrefix = `${urlCheck.origin}${provider.apiPathPrefix}`;
+  const providerLabel = provider.providerName || preset.name;
+
+  const primaryUrl = `${basePrefix}${preset.healthAuthPath}`;
+  const primaryRes = await fetch(primaryUrl, {
     method: 'GET',
     headers,
     redirect: 'manual',
     signal: AbortSignal.timeout(15_000),
   });
 
-  if (identityRes.ok) {
-    const identity = (await identityRes.json()) as VerifiedCallerIdentity;
-    if (identity.memberId) {
+  if (primaryRes.ok) {
+    if (provider.providerId === 'rest-v2') {
       try {
-        const memberRes = await fetch(
-          `${baseOrigin}/api/v2/members/${encodeURIComponent(identity.memberId)}`,
-          {
-            method: 'GET',
-            headers,
-            redirect: 'manual',
-            signal: AbortSignal.timeout(10_000),
+        const identity = (await primaryRes.json()) as VerifiedCallerIdentity;
+        if (identity.memberId) {
+          try {
+            const memberRes = await fetch(
+              `${basePrefix}/members/${encodeURIComponent(identity.memberId)}`,
+              {
+                method: 'GET',
+                headers,
+                redirect: 'manual',
+                signal: AbortSignal.timeout(10_000),
+              }
+            );
+            if (memberRes.ok) {
+              const member = (await memberRes.json()) as Partial<VerifiedCallerIdentity>;
+              return {
+                ...identity,
+                email: member.email ?? identity.email,
+                firstName: member.firstName ?? identity.firstName,
+                lastName: member.lastName ?? identity.lastName,
+                role: member.role ?? identity.role,
+              };
+            }
+          } catch {
+            return identity;
           }
-        );
-        if (memberRes.ok) {
-          const member = (await memberRes.json()) as Partial<VerifiedCallerIdentity>;
-          return {
-            ...identity,
-            email: member.email ?? identity.email,
-            firstName: member.firstName ?? identity.firstName,
-            lastName: member.lastName ?? identity.lastName,
-            role: member.role ?? identity.role,
-          };
         }
-      } catch {
         return identity;
+      } catch {
+        return { tokenName: `${providerLabel} API Key`, role: 'api' };
       }
     }
-    return identity;
+    return { tokenName: `${providerLabel} API Key`, role: 'api' };
   }
 
-  if (identityRes.status === 429) {
+  if (primaryRes.status === 429) {
     throw new UpstreamVerifyError(
-      'LaunchDarkly API rate limit exceeded. Please wait a moment and retry.',
+      `${providerLabel} API rate limit exceeded. Please wait a moment and retry.`,
       429,
       'rate_limited',
-      identityRes.headers.get('retry-after') || undefined
+      primaryRes.headers.get('retry-after') || undefined
     );
   }
 
-  // Some restricted/scoped tokens cannot read /caller-identity; fallback to /projects?limit=1
-  if (identityRes.status === 403 || identityRes.status === 404) {
-    const projectsRes = await fetch(`${baseOrigin}/api/v2/projects?limit=1`, {
+  // Some restricted/scoped tokens cannot read the primary identity endpoint; try fallback path
+  if (primaryRes.status === 403 || primaryRes.status === 404) {
+    const fallbackUrl = `${basePrefix}${preset.fallbackVerifyPath}`;
+    const fallbackRes = await fetch(fallbackUrl, {
       method: 'GET',
       headers,
       redirect: 'manual',
       signal: AbortSignal.timeout(15_000),
     });
-    if (projectsRes.ok) {
-      return { tokenName: 'Scoped API Token', role: 'custom' };
+    if (fallbackRes.ok) {
+      return { tokenName: `Scoped ${providerLabel} API Key`, role: 'custom' };
     }
-    if (projectsRes.status === 401) {
+    if (fallbackRes.status === 401) {
       throw new UpstreamVerifyError(
-        'Invalid or expired LaunchDarkly Access Token. Verify your Personal or Service Access Token.',
+        `Invalid or expired ${providerLabel} API key. Verify your credentials and authentication scheme.`,
         401,
         'unauthorized'
       );
     }
-    if (projectsRes.status === 429) {
+    if (fallbackRes.status === 429) {
       throw new UpstreamVerifyError(
-        'LaunchDarkly API rate limit exceeded. Please wait a moment and retry.',
+        `${providerLabel} API rate limit exceeded. Please wait a moment and retry.`,
         429,
         'rate_limited',
-        projectsRes.headers.get('retry-after') || undefined
+        fallbackRes.headers.get('retry-after') || undefined
       );
     }
     throw new UpstreamVerifyError(
-      `Your API token does not have permission to access projects (${projectsRes.status}).`,
-      projectsRes.status,
+      `Your API key does not have permission to access projects on ${providerLabel} (${fallbackRes.status}).`,
+      fallbackRes.status,
       'forbidden'
     );
   }
 
-  if (identityRes.status === 401) {
+  if (primaryRes.status === 401) {
     throw new UpstreamVerifyError(
-      'Invalid or expired LaunchDarkly Access Token. Verify your Personal or Service Access Token.',
+      `Invalid or expired ${providerLabel} API key. Verify your credentials and authentication scheme.`,
       401,
       'unauthorized'
     );
   }
 
   throw new UpstreamVerifyError(
-    `LaunchDarkly verification failed (${identityRes.status}).`,
-    identityRes.status >= 400 ? identityRes.status : 502,
+    `${providerLabel} verification failed (${primaryRes.status}).`,
+    primaryRes.status >= 400 ? primaryRes.status : 502,
     'verification_failed'
   );
 }
@@ -882,7 +973,7 @@ function sendJson(res: ServerResponse, status: number, payload: unknown) {
 /**
  * Shared /api/session HTTP handler used identically by Express and Vercel Serverless:
  * - GET: Restore & verify existing encrypted HttpOnly cookie session (auto-rotates key / refreshes idle window)
- * - POST: Rate-limited token verification & creation of a new encrypted HttpOnly cookie (0, 1, 7, or 30 days)
+ * - POST: Rate-limited credential verification & creation of a new encrypted HttpOnly cookie (0, 1, 7, or 30 days)
  * - PATCH: Extend an active encrypted session by 1, 7, or 30 days (bounded by 30-day hard cap from iat)
  * - DELETE: Clear the session cookie immediately
  */
@@ -925,7 +1016,10 @@ export async function handleSessionRequest(
     }
 
     try {
-      const callerIdentity = await verifyLaunchDarklyToken(activePayload.apiKey, activePayload.region);
+      const callerIdentity = await verifyProviderCredentials(
+        activePayload.apiKey,
+        activePayload.provider
+      );
       if (needsReseal) {
         res.setHeader(
           'Set-Cookie',
@@ -935,6 +1029,7 @@ export async function handleSessionRequest(
       sendJson(res, 200, {
         connected: true,
         region: activePayload.region,
+        provider: activePayload.provider,
         rememberDays: activePayload.rememberDays,
         expiresAt: computeEffectiveExpiry(activePayload),
         maxExpiresAt: activePayload.maxExp,
@@ -965,12 +1060,13 @@ export async function handleSessionRequest(
       sendJson(res, 200, {
         connected: true,
         region: activePayload.region,
+        provider: activePayload.provider,
         rememberDays: activePayload.rememberDays,
         expiresAt: computeEffectiveExpiry(activePayload),
         maxExpiresAt: activePayload.maxExp,
         idleExpiresAt: activePayload.idleExp,
         persistentSecretConfigured,
-        callerIdentity: { tokenName: 'Connected Access Token' },
+        callerIdentity: { tokenName: 'Connected API Key' },
         sealedSession: isEmbedded ? activeSealed : undefined,
       });
     }
@@ -1002,24 +1098,41 @@ export async function handleSessionRequest(
       if (!isValidApiKeyFormat(apiKey)) {
         sendJson(res, 400, {
           code: 'invalid_token',
-          message: 'Please enter a valid LaunchDarkly Personal or Service Access Token.',
+          message: 'Please enter a valid provider API key or access token.',
         });
         return;
       }
 
-      const rawRegion = typeof parsed.region === 'string' ? parsed.region.toLowerCase() : 'us';
-      if (rawRegion !== 'us' && rawRegion !== 'eu') {
+      const rawProviderObj =
+        parsed.provider && typeof parsed.provider === 'object'
+          ? (parsed.provider as Record<string, unknown>)
+          : {};
+
+      const providerValidation = validateProviderConfigInput({
+        providerId: rawProviderObj.providerId ?? parsed.providerId,
+        providerName: rawProviderObj.providerName ?? parsed.providerName,
+        region: rawProviderObj.region ?? parsed.region,
+        apiBaseUrl: rawProviderObj.apiBaseUrl ?? parsed.apiBaseUrl,
+        apiPathPrefix: rawProviderObj.apiPathPrefix ?? parsed.apiPathPrefix,
+        authHeaderName: rawProviderObj.authHeaderName ?? parsed.authHeaderName,
+        authScheme: rawProviderObj.authScheme ?? parsed.authScheme,
+        apiVersionHeader: rawProviderObj.apiVersionHeader ?? parsed.apiVersionHeader,
+        apiVersionValue: rawProviderObj.apiVersionValue ?? parsed.apiVersionValue,
+      });
+
+      if (!providerValidation.ok) {
         sendJson(res, 400, {
-          code: 'invalid_region',
-          message: 'Region must be "us" or "eu".',
+          code: 'invalid_provider_config',
+          message: providerValidation.message,
         });
         return;
       }
-      const region: LDRegion = rawRegion;
+
+      const provider = providerValidation.config;
       const rememberDays = normalizeDurationDays(parsed.rememberDays);
 
-      const callerIdentity = await verifyLaunchDarklyToken(apiKey.trim(), region);
-      const payload = createSessionPayload(apiKey.trim(), region, rememberDays);
+      const callerIdentity = await verifyProviderCredentials(apiKey.trim(), provider);
+      const payload = createSessionPayload(apiKey.trim(), provider, rememberDays);
       const sealed = sealSession(payload);
 
       res.setHeader(
@@ -1028,7 +1141,8 @@ export async function handleSessionRequest(
       );
       sendJson(res, 200, {
         connected: true,
-        region,
+        region: provider.region,
+        provider,
         rememberDays,
         expiresAt: computeEffectiveExpiry(payload),
         maxExpiresAt: payload.maxExp,
@@ -1071,8 +1185,8 @@ export async function handleSessionRequest(
       sendJson(res, 401, {
         code: ephemeralMismatch ? 'session_secret_missing' : 'session_expired',
         message: ephemeralMismatch
-          ? 'Session cookie could not be decrypted because SESSION_SECRET is not set on this server. Add a 32+ character SESSION_SECRET environment variable in Vercel Settings → Environment Variables and redeploy.'
-          : 'Your session has already expired. Please reconnect your LaunchDarkly Access Token.',
+          ? 'Session cookie could not be decrypted because SESSION_SECRET is not set on this server. Add a 32+ character SESSION_SECRET environment variable and redeploy.'
+          : 'Your session has already expired. Please reconnect your provider API key.',
       });
       return;
     }
@@ -1094,12 +1208,12 @@ export async function handleSessionRequest(
         sendJson(res, 400, {
           code: 'max_lifetime_reached',
           message:
-            'This session has reached its 30-day maximum lifetime. Please reconnect your Access Token to start a new session.',
+            'This session has reached its 30-day maximum lifetime. Please reconnect your API key to start a new session.',
         });
         return;
       }
 
-      const callerIdentity = await verifyLaunchDarklyToken(session.apiKey, session.region);
+      const callerIdentity = await verifyProviderCredentials(session.apiKey, session.provider);
       const nextExp = Math.min(now + extendDays * 24 * 60 * 60 * 1000, session.maxExp);
       const nextIdleExp = Math.min(now + IDLE_TIMEOUT_MS, session.maxExp);
       const nextPayload: SealedSessionPayload = {
@@ -1118,6 +1232,7 @@ export async function handleSessionRequest(
       sendJson(res, 200, {
         connected: true,
         region: nextPayload.region,
+        provider: nextPayload.provider,
         rememberDays: extendDays,
         expiresAt: computeEffectiveExpiry(nextPayload),
         maxExpiresAt: nextPayload.maxExp,
@@ -1128,7 +1243,6 @@ export async function handleSessionRequest(
       });
     } catch (err) {
       if (err instanceof UpstreamVerifyError) {
-        // ONLY 401 clears the cookie; 403 and 429 leave the active session intact
         if (err.status === 401) {
           res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
         }

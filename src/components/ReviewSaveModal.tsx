@@ -195,7 +195,13 @@ export function ReviewSaveModal() {
           </div>
 
           {error && (
-            <p className="text-xs text-red-600 dark:text-red-400">{error}</p>
+            <div
+              role="alert"
+              className="p-3 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 flex items-start gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+              <span className="leading-relaxed break-words">{error}</span>
+            </div>
           )}
 
           <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">

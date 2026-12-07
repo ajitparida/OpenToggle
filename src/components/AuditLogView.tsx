@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { AuditLogEntry, FeatureFlag } from '../types/launchdarkly';
+import type { AuditLogEntry, FeatureFlag } from '../types/featureFlags';
 import {
   formatDateGroupHeading,
   formatExactTimestamp,
@@ -943,7 +943,7 @@ export function AuditLogView({
                             </span>
 
                             <div className="min-w-0 space-y-1">
-                              {/* Sentence with LaunchDarkly blue highlights matching Screenshot 2 */}
+                              {/* Activity summary sentence with highlighted entities */}
                               <div className="text-[14px] leading-snug text-slate-800 dark:text-slate-200">
                                 <span className="font-semibold text-[#3B5BDB] dark:text-[#7B91FF]">
                                   {actorName}

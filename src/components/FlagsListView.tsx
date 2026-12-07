@@ -26,7 +26,7 @@ import React, {
   useState,
 } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { Environment, FeatureFlag } from '../types/launchdarkly';
+import type { Environment, FeatureFlag } from '../types/featureFlags';
 import { resolveFlagLifecycle } from '../utils/flagLifecycle';
 import { normalizeHexColor, slugifyKey } from '../utils/formatters';
 import { buildFlagsCacheKey, queryCache } from '../utils/queryCache';
@@ -1043,7 +1043,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
                 SDK not connected
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                Connect your LaunchDarkly API token or install your SDK to evaluate live flags.
+                Connect your flag provider API key or install your SDK to evaluate live flags.
               </p>
             </div>
           </div>

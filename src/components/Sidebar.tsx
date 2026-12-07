@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { NavSection } from '../types/launchdarkly';
+import type { NavSection } from '../types/featureFlags';
 import { getInitials } from '../utils/formatters';
 
 interface SidebarProps {
@@ -32,6 +32,7 @@ export function Sidebar({ onCreateFlag, onOpenShortcuts }: SidebarProps) {
   const {
     mode,
     region,
+    providerConfig,
     theme,
     toggleTheme,
     callerIdentity,
@@ -189,9 +190,9 @@ export function Sidebar({ onCreateFlag, onOpenShortcuts }: SidebarProps) {
           type="button"
           onClick={() => navigate('flags')}
           className="flex items-center gap-2 text-slate-900 dark:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#405BFF] rounded"
-          aria-label="LaunchDarkly Home"
+          aria-label="Feature Toggle Console Home"
         >
-          {/* LaunchDarkly modern directional arrow mark */}
+          {/* Directional toggle console mark */}
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path
               d="M4 12h11.5M10.5 6.5L16.5 12l-6 5.5"
@@ -324,7 +325,9 @@ export function Sidebar({ onCreateFlag, onOpenShortcuts }: SidebarProps) {
           <span className="flex items-center gap-2 truncate">
             <Plug className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">
-              {mode === 'live' ? `SDK & API (${region.toUpperCase()})` : 'Install SDK'}
+              {mode === 'live'
+                ? `${providerConfig.providerName}`
+                : 'Install SDK'}
             </span>
           </span>
           <ArrowRight className="w-3.5 h-3.5 shrink-0 opacity-80" />
@@ -465,7 +468,7 @@ export function Sidebar({ onCreateFlag, onOpenShortcuts }: SidebarProps) {
             callerIdentity?.email
               ? `${callerIdentity.firstName || ''} ${callerIdentity.lastName || ''} (${callerIdentity.email})`
               : mode === 'live'
-                ? 'Live LaunchDarkly API connected'
+                ? `Connected to ${providerConfig.providerName}`
                 : 'Sandbox account — click to connect API key'
           }
           className="w-7 h-7 rounded-full bg-[#4D7C0F] hover:opacity-90 text-white text-[11px] font-bold flex items-center justify-center shrink-0 transition-opacity"
@@ -500,7 +503,11 @@ export function Sidebar({ onCreateFlag, onOpenShortcuts }: SidebarProps) {
           <button
             type="button"
             onClick={() => openConnectionModal('api')}
-            title={mode === 'live' ? `Connected to Live API (${region.toUpperCase()})` : 'Connect LaunchDarkly API key'}
+            title={
+              mode === 'live'
+                ? `Connected to ${providerConfig.providerName} (${region.toUpperCase()})`
+                : 'Connect provider API key'
+            }
             className="relative p-1.5 rounded-md text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white transition-colors"
           >
             <Plug className="w-4 h-4" />

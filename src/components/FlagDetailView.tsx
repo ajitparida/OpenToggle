@@ -15,10 +15,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { FeatureFlag } from '../types/launchdarkly';
+import type { FeatureFlag } from '../types/featureFlags';
 import { formatRelativeTime, getInitials } from '../utils/formatters';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
 import {
   buildFlagDetailCacheKey,
   buildFlagsCacheKey,
@@ -28,10 +29,10 @@ import { FlagSettingsTab } from './FlagSettingsTab';
 import { FlagTargetingTab } from './FlagTargetingTab';
 import { FlagVariationsTab } from './FlagVariationsTab';
 
-const AuditLogView = lazy(() =>
+const AuditLogView = lazyWithRetry(() =>
   import('./AuditLogView').then((m) => ({ default: m.AuditLogView }))
 );
-const ChangeHistoryDrawer = lazy(() =>
+const ChangeHistoryDrawer = lazyWithRetry(() =>
   import('./AuditLogView').then((m) => ({ default: m.ChangeHistoryDrawer }))
 );
 

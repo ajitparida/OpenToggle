@@ -1,7 +1,7 @@
 import { Plus, Save, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { FeatureFlag, SemanticPatchInstruction, VariationValue } from '../types/launchdarkly';
+import type { FeatureFlag, SemanticPatchInstruction, VariationValue } from '../types/featureFlags';
 import { getVariationColorDot } from '../utils/formatters';
 
 interface FlagVariationsTabProps {

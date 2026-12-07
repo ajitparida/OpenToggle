@@ -1,11 +1,19 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
-  ALLOWED_LD_ORIGINS,
+  ALLOWED_PROVIDER_IDS,
+  buildDefaultServerProviderConfig,
+  buildProviderAuthHeaders,
+  getServerProviderPreset,
+  validateProviderBaseUrlSync,
+  verifyPublicProviderHost,
+  type ApiRegion,
+  type ProviderId,
+} from './providers.js';
+import {
   getClientIp,
   readSessionFromRequest,
   sanitizeErrorMessage,
   verifySameOriginRequest,
-  type LDRegion,
 } from './sessionCrypto.js';
 
 export type HealthStatus = 'operational' | 'degraded' | 'unauthorized' | 'unreachable';
@@ -13,7 +21,9 @@ export type HealthStatus = 'operational' | 'degraded' | 'unauthorized' | 'unreac
 export interface HealthCheckResponse {
   ok: boolean;
   status: HealthStatus;
-  region: LDRegion;
+  providerId: ProviderId;
+  providerName: string;
+  region: ApiRegion;
   host: string;
   endpoint: string;
   authenticated: boolean;
@@ -30,7 +40,9 @@ const HEALTH_MAX_ATTEMPTS = 30;
 const MAX_HEALTH_IPS = 2000;
 const healthHits = new Map<string, number[]>();
 
-function checkHealthRateLimit(req: IncomingMessage): { allowed: true } | { allowed: false; retryAfterSec: number } {
+function checkHealthRateLimit(
+  req: IncomingMessage
+): { allowed: true } | { allowed: false; retryAfterSec: number } {
   const now = Date.now();
   const cutoff = now - HEALTH_WINDOW_MS;
   const ip = getClientIp(req);
@@ -66,7 +78,10 @@ function sendJson(res: ServerResponse, status: number, payload: unknown) {
   res.end(JSON.stringify(payload));
 }
 
-export async function handleHealthCheckRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+export async function handleHealthCheckRequest(
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> {
   res.setHeader('Cache-Control', 'no-store, private');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -95,26 +110,82 @@ export async function handleHealthCheckRequest(req: IncomingMessage, res: Server
 
   const parsedUrl = new URL(req.url || '/', 'http://localhost');
   const requestedRegionParam = (parsedUrl.searchParams.get('region') || '').toLowerCase().trim();
-  const requestedRegion: LDRegion = requestedRegionParam === 'eu' ? 'eu' : 'us';
+  const requestedRegion: ApiRegion = requestedRegionParam === 'eu' ? 'eu' : 'us';
+  const requestedProviderParam = (parsedUrl.searchParams.get('provider') || '').toLowerCase().trim();
+  const requestedProviderId: ProviderId = ALLOWED_PROVIDER_IDS.has(
+    requestedProviderParam as ProviderId
+  )
+    ? (requestedProviderParam as ProviderId)
+    : 'rest-v2';
 
   // Only inspect the encrypted session cookie when called from same-origin app requests
   const sameOriginOk = verifySameOriginRequest(req).ok;
   const session = sameOriginOk ? readSessionFromRequest(req).session : null;
 
-  const region: LDRegion = session ? session.region : requestedRegion;
-  const baseOrigin = ALLOWED_LD_ORIGINS[region];
-  const host = new URL(baseOrigin).host;
-  const authenticated = Boolean(session);
-  const endpoint = authenticated ? '/api/v2/caller-identity' : '/api/v2/public-ip-list';
-  const targetUrl = `${baseOrigin}${endpoint}`;
+  const activeProvider = session
+    ? session.provider
+    : buildDefaultServerProviderConfig(
+        requestedProviderId === 'custom' ? 'rest-v2' : requestedProviderId,
+        requestedRegion
+      );
 
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    'LD-API-Version': '20240415',
-  };
-  if (session) {
-    headers.Authorization = session.apiKey;
+  const preset = getServerProviderPreset(activeProvider.providerId);
+  const authenticated = Boolean(session);
+
+  const urlCheck = validateProviderBaseUrlSync(activeProvider.apiBaseUrl);
+  if (!urlCheck.ok) {
+    sendJson(res, 200, {
+      ok: false,
+      status: 'unreachable',
+      providerId: activeProvider.providerId,
+      providerName: activeProvider.providerName,
+      region: activeProvider.region,
+      host: activeProvider.apiBaseUrl,
+      endpoint: activeProvider.apiPathPrefix || '/',
+      authenticated,
+      httpStatus: null,
+      latencyMs: 1,
+      checkedAt: Date.now(),
+      message: urlCheck.message,
+    } satisfies HealthCheckResponse);
+    return;
   }
+
+  const dnsCheck = await verifyPublicProviderHost(urlCheck.hostname);
+  if (!dnsCheck.ok) {
+    sendJson(res, 200, {
+      ok: false,
+      status: 'unreachable',
+      providerId: activeProvider.providerId,
+      providerName: activeProvider.providerName,
+      region: activeProvider.region,
+      host: urlCheck.hostname,
+      endpoint: activeProvider.apiPathPrefix || '/',
+      authenticated,
+      httpStatus: null,
+      latencyMs: 1,
+      checkedAt: Date.now(),
+      message: dnsCheck.message,
+    } satisfies HealthCheckResponse);
+    return;
+  }
+
+  const probeSubPath = authenticated
+    ? preset.healthAuthPath
+    : preset.healthPublicPath || preset.healthAuthPath;
+  const endpoint = `${activeProvider.apiPathPrefix}${probeSubPath}`;
+  const targetUrl = `${urlCheck.origin}${endpoint}`;
+  const host = new URL(urlCheck.origin).host;
+  const providerLabel = activeProvider.providerName || preset.name;
+
+  const headers: Record<string, string> = session
+    ? buildProviderAuthHeaders(activeProvider, session.apiKey)
+    : {
+        Accept: 'application/json',
+        ...(activeProvider.apiVersionHeader && activeProvider.apiVersionValue
+          ? { [activeProvider.apiVersionHeader]: activeProvider.apiVersionValue }
+          : {}),
+      };
 
   const startedAt = Date.now();
 
@@ -130,7 +201,6 @@ export async function handleHealthCheckRequest(req: IncomingMessage, res: Server
     const checkedAt = Date.now();
     const httpStatus = upstreamRes.status;
 
-    // Drain body cleanly to avoid leaking sockets
     try {
       await upstreamRes.text();
     } catch {
@@ -145,40 +215,47 @@ export async function handleHealthCheckRequest(req: IncomingMessage, res: Server
       if (latencyMs >= DEGRADED_LATENCY_MS) {
         status = 'degraded';
         ok = true;
-        message = `LaunchDarkly REST API responded slowly (${latencyMs}ms).`;
+        message = `${providerLabel} API responded slowly (${latencyMs}ms).`;
       } else {
         status = 'operational';
         ok = true;
         message = authenticated
-          ? 'LaunchDarkly REST API is reachable and your session token is valid.'
-          : 'LaunchDarkly REST API is reachable and responding normally.';
+          ? `${providerLabel} API is reachable and your session key is valid.`
+          : `${providerLabel} API is reachable and responding normally.`;
       }
+    } else if (httpStatus === 401 && !authenticated && !preset.healthPublicPath) {
+      // Unauthenticated probe on providers without a public endpoint confirms API reachability
+      status = latencyMs >= DEGRADED_LATENCY_MS ? 'degraded' : 'operational';
+      ok = true;
+      message = `${providerLabel} API is reachable (authentication required for requests).`;
     } else if (httpStatus === 401 && authenticated) {
       status = 'unauthorized';
       ok = false;
-      message = 'LaunchDarkly REST API is reachable, but your Access Token was rejected (401).';
+      message = `${providerLabel} API is reachable, but your API key was rejected (401).`;
     } else if (httpStatus === 429) {
       status = 'degraded';
       ok = false;
-      message = 'LaunchDarkly REST API is rate limiting requests (429).';
+      message = `${providerLabel} API is rate limiting requests (429).`;
     } else if (httpStatus >= 300 && httpStatus < 400) {
       status = 'degraded';
       ok = false;
-      message = `LaunchDarkly REST API returned an unexpected redirect (${httpStatus}).`;
+      message = `${providerLabel} API returned an unexpected redirect (${httpStatus}).`;
     } else if (httpStatus >= 500) {
       status = 'unreachable';
       ok = false;
-      message = `LaunchDarkly REST API returned a server error (${httpStatus}).`;
+      message = `${providerLabel} API returned a server error (${httpStatus}).`;
     } else {
       status = 'degraded';
       ok = false;
-      message = `LaunchDarkly REST API returned HTTP ${httpStatus}.`;
+      message = `${providerLabel} API returned HTTP ${httpStatus}.`;
     }
 
     const payload: HealthCheckResponse = {
       ok,
       status,
-      region,
+      providerId: activeProvider.providerId,
+      providerName: providerLabel,
+      region: activeProvider.region,
       host,
       endpoint,
       authenticated,
@@ -191,13 +268,16 @@ export async function handleHealthCheckRequest(req: IncomingMessage, res: Server
   } catch (err) {
     const latencyMs = Math.max(1, Date.now() - startedAt);
     const checkedAt = Date.now();
-    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    const isTimeout =
+      err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     const detail = err instanceof Error ? sanitizeErrorMessage(err.message) : 'Connection failed';
 
     const payload: HealthCheckResponse = {
       ok: false,
       status: 'unreachable',
-      region,
+      providerId: activeProvider.providerId,
+      providerName: providerLabel,
+      region: activeProvider.region,
       host,
       endpoint,
       authenticated,
@@ -205,8 +285,8 @@ export async function handleHealthCheckRequest(req: IncomingMessage, res: Server
       latencyMs,
       checkedAt,
       message: isTimeout
-        ? `LaunchDarkly REST API timed out after ${Math.round(HEALTH_TIMEOUT_MS / 1000)}s.`
-        : `Unable to reach LaunchDarkly REST API: ${detail}`,
+        ? `${providerLabel} API timed out after ${Math.round(HEALTH_TIMEOUT_MS / 1000)}s.`
+        : `Unable to reach ${providerLabel} API: ${detail}`,
     };
     sendJson(res, 200, payload);
   }

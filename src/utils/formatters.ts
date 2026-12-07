@@ -4,7 +4,7 @@ import type {
   SemanticPatchInstruction,
   Variation,
   VariationValue,
-} from '../types/launchdarkly';
+} from '../types/featureFlags';
 
 export function slugifyKey(input: string): string {
   return input
@@ -79,7 +79,7 @@ export function getInitials(firstName?: string, lastName?: string, fallback?: st
     if (parts.length >= 2) return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
     if (cleaned.length >= 2) return cleaned.slice(0, 2).toUpperCase();
   }
-  return 'LD';
+  return 'FT';
 }
 
 export function formatVariationValue(value: VariationValue): string {
@@ -126,7 +126,7 @@ export function maskSecret(secret: string): string {
 }
 
 /**
- * Computes human-readable change summary and LaunchDarkly Semantic Patch instructions
+ * Computes human-readable change summary and Semantic Patch instructions
  * comparing an original environment targeting configuration to a modified draft.
  */
 export function diffFlagEnvironmentConfig(

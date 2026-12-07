@@ -32,15 +32,19 @@
   "rewrites": [
     {
       "source": "/api/session",
-      "destination": "/api/ld?__route=session"
+      "destination": "/api/proxy?__route=session"
     },
     {
       "source": "/api/health",
-      "destination": "/api/ld?__route=health"
+      "destination": "/api/proxy?__route=health"
+    },
+    {
+      "source": "/api/provider/(.*)",
+      "destination": "/api/proxy?__proxy_path=$1"
     },
     {
       "source": "/api/ld/(.*)",
-      "destination": "/api/ld?__ld_path=$1"
+      "destination": "/api/proxy?__proxy_path=$1"
     },
     {
       "source": "/((?!api/).*)",

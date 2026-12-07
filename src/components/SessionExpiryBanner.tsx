@@ -1,7 +1,7 @@
 import { Clock, KeyRound, Loader2, RefreshCw, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { ExtendDurationDays } from '../types/launchdarkly';
+import type { ExtendDurationDays } from '../types/featureFlags';
 
 const MULTI_DAY_EARLY_WARNING_MS = 24 * 60 * 60 * 1000; // 24 hours for 7d/30d sessions
 const ONE_DAY_EARLY_WARNING_MS = 4 * 60 * 60 * 1000; // 4 hours for 1-day sessions
@@ -172,7 +172,7 @@ export function SessionExpiryBanner() {
               </div>
               <p className="text-[11.5px] text-slate-600 dark:text-slate-400 mt-0.5 leading-snug">
                 {atHardCap
-                  ? 'Approaching the 30-day maximum session lifetime. Reconnect your LaunchDarkly token to start a fresh window.'
+                  ? 'Approaching the 30-day maximum session lifetime. Reconnect your provider API key to start a fresh window.'
                   : 'Extend your encrypted session now to avoid interruption mid-action.'}
               </p>
             </div>

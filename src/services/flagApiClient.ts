@@ -1,6 +1,8 @@
+import { buildDefaultProviderConfig, getProviderDisplayHost } from '../config/providers';
 import type {
   ApiHealthResult,
   ApiLatencySample,
+  ApiRegion,
   AuditLogEntry,
   ContextInstance,
   CreateEnvironmentInput,
@@ -8,24 +10,25 @@ import type {
   CreateProjectInput,
   CreateSegmentInput,
   Environment,
+  ExtendDurationDays,
   FeatureFlag,
   JsonPatchOp,
-  LDRegion,
   Project,
+  ProviderConnectionConfig,
   RateLimitInfo,
   Segment,
   SemanticPatchInstruction,
-  ExtendDurationDays,
   SessionDurationDays,
   SessionInfo,
   WorkspaceMode,
-} from '../types/launchdarkly';
+} from '../types/featureFlags';
 import { sandboxEngine } from './sandboxEngine';
 
 const CLIENT_CSRF_HEADER = 'X-Requested-With';
-const CLIENT_CSRF_VALUE = 'ld-console';
-const CLIENT_CONTEXT_HEADER = 'X-LD-Context';
-const SEALED_SESSION_HEADER = 'X-LD-Session';
+const CLIENT_CSRF_VALUE = 'ft-console';
+const CLIENT_CONTEXT_HEADER = 'X-FT-Context';
+const SEALED_SESSION_HEADER = 'X-FT-Session';
+const SEMANTIC_PATCH_CONTENT_TYPE = 'application/json; domain-model=launchdarkly.semanticpatch';
 
 function isRunningInIframe(): boolean {
   if (typeof window === 'undefined') return false;
@@ -46,9 +49,28 @@ function buildBaseClientHeaders(): Record<string, string> {
   return headers;
 }
 
-export interface LDClientConfig {
+function looksLikeHtml(text: string): boolean {
+  const trimmed = text.trim().toLowerCase();
+  return (
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<html') ||
+    /<(html|head|body|title|h1|h2|p|div|script|style)\b/i.test(trimmed)
+  );
+}
+
+function sanitizeClientErrorMessage(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed || looksLikeHtml(trimmed)) return fallback;
+  const stripped = trimmed.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!stripped) return fallback;
+  return stripped.length > 320 ? `${stripped.slice(0, 317)}…` : stripped;
+}
+
+export interface FlagClientConfig {
   mode: WorkspaceMode;
-  region: LDRegion;
+  region: ApiRegion;
+  provider?: ProviderConnectionConfig;
   sealedSession?: string;
   onRateLimit?: (info: RateLimitInfo) => void;
   onSessionExpired?: (details?: { code?: string; message?: string }) => void;
@@ -56,27 +78,34 @@ export interface LDClientConfig {
   onApiLatency?: (sample: ApiLatencySample) => void;
 }
 
-export class LaunchDarklyApiError extends Error {
+export class FlagApiError extends Error {
   status: number;
   code?: string;
 
   constructor(message: string, status: number, code?: string) {
     super(message);
-    this.name = 'LaunchDarklyApiError';
+    this.name = 'FlagApiError';
     this.status = status;
     this.code = code;
   }
 }
 
-export class LaunchDarklyClient {
-  private config: LDClientConfig;
+export class FeatureFlagClient {
+  private config: FlagClientConfig;
 
-  constructor(config: LDClientConfig) {
+  constructor(config: FlagClientConfig) {
     this.config = config;
   }
 
-  updateConfig(config: LDClientConfig) {
+  updateConfig(config: FlagClientConfig) {
     this.config = config;
+  }
+
+  private getActiveProvider(): ProviderConnectionConfig {
+    return (
+      this.config.provider ||
+      buildDefaultProviderConfig('rest-v2', this.config.region === 'eu' ? 'eu' : 'us')
+    );
   }
 
   private getNowMs(): number {
@@ -114,11 +143,12 @@ export class LaunchDarklyClient {
       beta?: boolean;
     }
   ): Promise<T> {
+    const provider = this.getActiveProvider();
+    const providerLabel = provider.providerName || 'Provider';
     const methodLabel = (options?.method || 'GET').toUpperCase();
     const cleanResource = path.split('?')[0];
     const headers: Record<string, string> = {
       ...buildBaseClientHeaders(),
-      'X-LD-Region': this.config.region,
     };
 
     if (this.config.sealedSession) {
@@ -132,13 +162,13 @@ export class LaunchDarklyClient {
     }
 
     if (options?.beta) {
-      headers['X-LD-Beta'] = 'true';
+      headers['X-Provider-Beta'] = 'true';
     }
 
     const startedAt = this.getNowMs();
     let res: Response;
     try {
-      res = await fetch(`/api/ld${path}`, {
+      res = await fetch(`/api/provider${path}`, {
         method: methodLabel,
         credentials: 'include',
         headers,
@@ -153,15 +183,20 @@ export class LaunchDarklyClient {
 
     this.emitApiLatency(methodLabel, cleanResource, this.getNowMs() - startedAt, res.status, res.ok);
 
-    const refreshedSealed = res.headers.get('x-ld-session-refresh') || undefined;
-    const refreshedExpiresAtRaw = res.headers.get('x-ld-session-expires-at');
+    const refreshedSealed =
+      res.headers.get('x-ft-session-refresh') || res.headers.get('x-ld-session-refresh') || undefined;
+    const refreshedExpiresAtRaw =
+      res.headers.get('x-ft-session-expires-at') || res.headers.get('x-ld-session-expires-at');
     const refreshedExpiresAt = refreshedExpiresAtRaw ? Number(refreshedExpiresAtRaw) : undefined;
     if (
       this.config.onSessionRefreshed &&
       (refreshedSealed || (refreshedExpiresAt !== undefined && Number.isFinite(refreshedExpiresAt)))
     ) {
       this.config.onSessionRefreshed({
-        expiresAt: refreshedExpiresAt && Number.isFinite(refreshedExpiresAt) ? refreshedExpiresAt : undefined,
+        expiresAt:
+          refreshedExpiresAt && Number.isFinite(refreshedExpiresAt)
+            ? refreshedExpiresAt
+            : undefined,
         sealedSession: refreshedSealed,
       });
     }
@@ -182,11 +217,13 @@ export class LaunchDarklyClient {
     }
 
     const text = await res.text();
+    const responseCt = (res.headers.get('content-type') || '').toLowerCase();
     let data: unknown = undefined;
     try {
       data = text ? JSON.parse(text) : undefined;
     } catch {
-      data = { message: text };
+      const isHtml = responseCt.includes('text/html') || looksLikeHtml(text);
+      data = isHtml ? {} : { message: text };
     }
 
     if (!res.ok) {
@@ -194,25 +231,36 @@ export class LaunchDarklyClient {
         message?: string;
         code?: string;
       };
-      // ONLY 401 indicates an invalid/expired token; 403 (insufficient permissions) and 429 (rate limit) keep the session active
+      // ONLY 401 indicates an invalid/expired key; 403 and 429 keep the session active
       if (res.status === 401 && this.config.onSessionExpired) {
-        this.config.onSessionExpired({ code: errObj.code, message: errObj.message });
+        this.config.onSessionExpired({
+          code: errObj.code,
+          message: sanitizeClientErrorMessage(
+            errObj.message,
+            `Your ${providerLabel} session expired.`
+          ),
+        });
       }
-      const cleanResource = path.split('?')[0];
-      const methodLabel = (options?.method || 'GET').toUpperCase();
       const defaultMsg =
         res.status === 401
-          ? 'Your LaunchDarkly session expired or the Access Token is no longer valid. Please reconnect.'
+          ? `Your ${providerLabel} session expired or the API key is no longer valid. Please reconnect.`
           : res.status === 403
-            ? `Access denied by LaunchDarkly (403) for ${methodLabel} ${cleanResource}. Your API token does not have permission for this resource.`
-            : res.status === 429
-              ? 'LaunchDarkly API rate limit exceeded. Please wait a moment and retry.'
-              : `LaunchDarkly API error (${res.status})`;
+            ? `Access denied (403 Forbidden) for ${methodLabel} ${cleanResource}. Check that your ${providerLabel} API key has write permissions for this project/environment, or verify that no proxy/firewall blocked the request.`
+            : res.status === 404
+              ? `Resource not found on ${providerLabel} (404) for ${cleanResource}.`
+              : res.status === 429
+                ? `${providerLabel} API rate limit exceeded. Please wait a moment and retry.`
+                : res.status >= 500
+                  ? `${providerLabel} is temporarily unavailable (HTTP ${res.status}). Please try again in a moment.`
+                  : `${providerLabel} API error (HTTP ${res.status})`;
+      const cleanUpstreamMsg = sanitizeClientErrorMessage(errObj.message, '');
       const resolvedMsg =
-        res.status === 403 && errObj.code === 'forbidden'
-          ? `Access denied by LaunchDarkly for ${methodLabel} ${cleanResource}: ${errObj.message || 'insufficient token permissions'}. Check your token role/policy in LaunchDarkly Account Settings → Authorization.`
-          : errObj.message || defaultMsg;
-      throw new LaunchDarklyApiError(resolvedMsg, res.status, errObj.code);
+        res.status === 403 && errObj.code === 'forbidden' && cleanUpstreamMsg
+          ? cleanUpstreamMsg.toLowerCase().includes('access denied')
+            ? cleanUpstreamMsg
+            : `Access denied by ${providerLabel} for ${methodLabel} ${cleanResource}: ${cleanUpstreamMsg}. Check your API key permissions in your provider settings.`
+          : cleanUpstreamMsg || defaultMsg;
+      throw new FlagApiError(resolvedMsg, res.status, errObj.code);
     }
 
     return data as T;
@@ -233,7 +281,7 @@ export class LaunchDarklyClient {
 
   async createSession(
     apiKey: string,
-    region: LDRegion,
+    provider: ProviderConnectionConfig,
     rememberDays: SessionDurationDays
   ): Promise<SessionInfo> {
     const res = await fetch('/api/session', {
@@ -243,7 +291,12 @@ export class LaunchDarklyClient {
         'Content-Type': 'application/json',
         ...buildBaseClientHeaders(),
       },
-      body: JSON.stringify({ apiKey, region, rememberDays }),
+      body: JSON.stringify({
+        apiKey,
+        region: provider.region,
+        provider,
+        rememberDays,
+      }),
     });
 
     const text = await res.text();
@@ -251,7 +304,7 @@ export class LaunchDarklyClient {
     try {
       data = text ? JSON.parse(text) : undefined;
     } catch {
-      data = { message: text };
+      data = looksLikeHtml(text) ? {} : { message: text };
     }
 
     if (!res.ok) {
@@ -259,8 +312,12 @@ export class LaunchDarklyClient {
         message?: string;
         code?: string;
       };
-      throw new LaunchDarklyApiError(
-        errObj.message || `Unable to connect to LaunchDarkly (${res.status}).`,
+      const fallbackMsg =
+        res.status === 403
+          ? `Access denied (403 Forbidden) while connecting to ${provider.providerName || 'provider'}. Check your API key permissions or network firewall settings.`
+          : `Unable to connect to ${provider.providerName || 'provider'} (HTTP ${res.status}).`;
+      throw new FlagApiError(
+        sanitizeClientErrorMessage(errObj.message, fallbackMsg),
         res.status,
         errObj.code
       );
@@ -290,7 +347,7 @@ export class LaunchDarklyClient {
     try {
       data = text ? JSON.parse(text) : undefined;
     } catch {
-      data = { message: text };
+      data = looksLikeHtml(text) ? {} : { message: text };
     }
 
     if (!res.ok) {
@@ -298,14 +355,12 @@ export class LaunchDarklyClient {
         message?: string;
         code?: string;
       };
+      const fallbackMsg = `Unable to extend session (HTTP ${res.status}).`;
+      const cleanMsg = sanitizeClientErrorMessage(errObj.message, fallbackMsg);
       if (res.status === 401 && this.config.onSessionExpired) {
-        this.config.onSessionExpired({ code: errObj.code, message: errObj.message });
+        this.config.onSessionExpired({ code: errObj.code, message: cleanMsg });
       }
-      throw new LaunchDarklyApiError(
-        errObj.message || `Unable to extend session (${res.status}).`,
-        res.status,
-        errObj.code
-      );
+      throw new FlagApiError(cleanMsg, res.status, errObj.code);
     }
 
     return data as SessionInfo;
@@ -320,8 +375,10 @@ export class LaunchDarklyClient {
   }
 
   async checkApiHealth(signal?: AbortSignal): Promise<ApiHealthResult> {
-    const region = this.config.region;
-    const fallbackHost = region === 'eu' ? 'app.eu.launchdarkly.com' : 'app.launchdarkly.com';
+    const provider = this.getActiveProvider();
+    const region = provider.region;
+    const fallbackHost = getProviderDisplayHost(provider);
+    const fallbackEndpoint = `${provider.apiPathPrefix}${this.config.mode === 'live' ? '/caller-identity' : '/public-ip-list'}`;
     const headers: Record<string, string> = {
       ...buildBaseClientHeaders(),
     };
@@ -329,9 +386,14 @@ export class LaunchDarklyClient {
       headers[SEALED_SESSION_HEADER] = this.config.sealedSession;
     }
 
+    const qs = new URLSearchParams({
+      region,
+      provider: provider.providerId,
+    });
+
     const startedAt = this.getNowMs();
     try {
-      const res = await fetch(`/api/health?region=${encodeURIComponent(region)}`, {
+      const res = await fetch(`/api/health?${qs.toString()}`, {
         method: 'GET',
         credentials: 'include',
         headers,
@@ -349,15 +411,15 @@ export class LaunchDarklyClient {
         } catch {
           // Ignore non-JSON error bodies
         }
-        const endpoint =
-          this.config.mode === 'live' ? '/api/v2/caller-identity' : '/api/v2/public-ip-list';
-        this.emitApiLatency('GET', endpoint, latencyMs, res.status, false);
+        this.emitApiLatency('GET', fallbackEndpoint, latencyMs, res.status, false);
         return {
           ok: false,
           status: res.status === 429 ? 'degraded' : 'unreachable',
+          providerId: provider.providerId,
+          providerName: provider.providerName,
           region,
           host: fallbackHost,
-          endpoint,
+          endpoint: fallbackEndpoint,
           authenticated: this.config.mode === 'live',
           httpStatus: res.status,
           latencyMs,
@@ -375,11 +437,7 @@ export class LaunchDarklyClient {
             ? 'operational'
             : 'unreachable';
       const normalizedEndpoint =
-        typeof raw?.endpoint === 'string' && raw.endpoint
-          ? raw.endpoint
-          : this.config.mode === 'live'
-            ? '/api/v2/caller-identity'
-            : '/api/v2/public-ip-list';
+        typeof raw?.endpoint === 'string' && raw.endpoint ? raw.endpoint : fallbackEndpoint;
       const normalizedLatency =
         typeof raw?.latencyMs === 'number' && Number.isFinite(raw.latencyMs) && raw.latencyMs > 0
           ? Math.round(raw.latencyMs)
@@ -387,7 +445,9 @@ export class LaunchDarklyClient {
       const payload: ApiHealthResult = {
         ok: Boolean(raw?.ok ?? normalizedStatus === 'operational'),
         status: normalizedStatus,
-        region: raw?.region === 'eu' ? 'eu' : region,
+        providerId: raw?.providerId || provider.providerId,
+        providerName: raw?.providerName || provider.providerName,
+        region: raw?.region || region,
         host: typeof raw?.host === 'string' && raw.host ? raw.host : fallbackHost,
         endpoint: normalizedEndpoint,
         authenticated: Boolean(raw?.authenticated ?? this.config.mode === 'live'),
@@ -398,8 +458,8 @@ export class LaunchDarklyClient {
           typeof raw?.message === 'string' && raw.message
             ? raw.message
             : normalizedStatus === 'operational'
-              ? 'LaunchDarkly REST API is reachable and responding normally.'
-              : 'Unable to verify LaunchDarkly REST API status.',
+              ? `${provider.providerName || 'Provider'} API is reachable and responding normally.`
+              : `Unable to verify ${provider.providerName || 'provider'} API status.`,
       };
       this.emitApiLatency('GET', payload.endpoint, payload.latencyMs, payload.httpStatus, payload.ok);
       return payload;
@@ -408,15 +468,15 @@ export class LaunchDarklyClient {
         throw err;
       }
       const latencyMs = Math.max(1, Math.round(this.getNowMs() - startedAt));
-      const endpoint =
-        this.config.mode === 'live' ? '/api/v2/caller-identity' : '/api/v2/public-ip-list';
-      this.emitApiLatency('GET', endpoint, latencyMs, null, false);
+      this.emitApiLatency('GET', fallbackEndpoint, latencyMs, null, false);
       return {
         ok: false,
         status: 'unreachable',
+        providerId: provider.providerId,
+        providerName: provider.providerName,
         region,
         host: fallbackHost,
-        endpoint,
+        endpoint: fallbackEndpoint,
         authenticated: this.config.mode === 'live',
         httpStatus: null,
         latencyMs,
@@ -424,33 +484,47 @@ export class LaunchDarklyClient {
         message:
           typeof navigator !== 'undefined' && navigator.onLine === false
             ? 'Browser is offline. Connectivity will resume automatically when your network returns.'
-            : 'Unable to reach the LaunchDarkly health check service.',
+            : 'Unable to reach the provider health check service.',
       };
     }
   }
 
-  private stripApiV2Prefix(href: string): string | null {
+  private stripApiPrefix(href: string): string | null {
     const trimmed = href.trim();
     if (!trimmed) return null;
+    const provider = this.getActiveProvider();
+    const prefix = provider.apiPathPrefix || '';
+
+    let expectedHost = '';
+    try {
+      expectedHost = new URL(provider.apiBaseUrl).hostname.toLowerCase();
+    } catch {
+      expectedHost = '';
+    }
+
     try {
       if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
         const u = new URL(trimmed);
-        if (
-          u.protocol !== 'https:' ||
-          (u.hostname !== 'app.launchdarkly.com' && u.hostname !== 'app.eu.launchdarkly.com')
-        ) {
+        if (u.protocol !== 'https:' || (expectedHost && u.hostname.toLowerCase() !== expectedHost)) {
           return null;
         }
-        if (!u.pathname.startsWith('/api/v2/')) return null;
-        const stripped = `${u.pathname.replace(/^\/api\/v2/, '')}${u.search}`;
+        if (prefix && !u.pathname.startsWith(`${prefix}/`)) return null;
+        const strippedPath = prefix ? u.pathname.slice(prefix.length) : u.pathname;
+        const stripped = `${strippedPath}${u.search}`;
         return stripped.startsWith('/') ? stripped : null;
       }
     } catch {
       return null;
     }
-    if (!trimmed.startsWith('/api/v2/') && !trimmed.startsWith('/')) return null;
-    const stripped = trimmed.replace(/^\/api\/v2/, '');
-    return stripped.startsWith('/') && !stripped.startsWith('//') ? stripped : null;
+
+    if (prefix && trimmed.startsWith(`${prefix}/`)) {
+      const stripped = trimmed.slice(prefix.length);
+      return stripped.startsWith('/') && !stripped.startsWith('//') ? stripped : null;
+    }
+    if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+      return trimmed;
+    }
+    return null;
   }
 
   // ---- Projects & Environments ----
@@ -459,12 +533,17 @@ export class LaunchDarklyClient {
       return sandboxEngine.getProjects();
     }
     type RawProject = Omit<Project, 'environments'> & {
+      id?: string | number;
       environments?: Environment[] | { items: Environment[]; _links?: { next?: { href: string } } };
     };
-    type PaginatedProjects = {
-      items?: RawProject[];
-      _links?: { next?: { href: string } };
-    };
+    type PaginatedProjects =
+      | RawProject[]
+      | {
+          items?: RawProject[];
+          projects?: RawProject[];
+          results?: RawProject[];
+          _links?: { next?: { href: string } };
+        };
 
     const rawProjects: RawProject[] = [];
     let nextPath: string | null = '/projects?expand=environments&limit=50';
@@ -473,15 +552,21 @@ export class LaunchDarklyClient {
     while (nextPath && pages < 10) {
       pages += 1;
       const res: PaginatedProjects = await this.liveFetch<PaginatedProjects>(nextPath);
-      rawProjects.push(...(res.items || []));
-      nextPath = res._links?.next?.href ? this.stripApiV2Prefix(res._links.next.href) : null;
+      if (Array.isArray(res)) {
+        rawProjects.push(...res);
+        nextPath = null;
+      } else {
+        rawProjects.push(...(res.items || res.projects || res.results || []));
+        nextPath = res._links?.next?.href ? this.stripApiPrefix(res._links.next.href) : null;
+      }
     }
 
     const normalized: Project[] = [];
     const seenKeys = new Set<string>();
     for (const raw of rawProjects) {
-      if (seenKeys.has(raw.key)) continue;
-      seenKeys.add(raw.key);
+      const key = raw.key || String(raw.id || raw._id || '');
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
 
       let envs: Environment[] = [];
       let envNextPath: string | null = null;
@@ -490,28 +575,42 @@ export class LaunchDarklyClient {
       } else if (raw.environments && Array.isArray(raw.environments.items)) {
         envs = [...raw.environments.items];
         if (raw.environments._links?.next?.href) {
-          envNextPath = this.stripApiV2Prefix(raw.environments._links.next.href);
+          envNextPath = this.stripApiPrefix(raw.environments._links.next.href);
         }
       } else {
-        envNextPath = `/projects/${encodeURIComponent(raw.key)}/environments?limit=50`;
+        envNextPath = `/projects/${encodeURIComponent(key)}/environments?limit=50`;
       }
 
       let envPages = 0;
       while (envNextPath && envPages < 10) {
         envPages += 1;
         try {
-          const envRes: { items?: Environment[]; _links?: { next?: { href: string } } } =
+          const envRes:
+            | Environment[]
+            | { items?: Environment[]; environments?: Environment[]; _links?: { next?: { href: string } } } =
             await this.liveFetch(envNextPath);
-          envs.push(...(envRes.items || []));
-          envNextPath = envRes._links?.next?.href
-            ? this.stripApiV2Prefix(envRes._links.next.href)
-            : null;
+          if (Array.isArray(envRes)) {
+            envs.push(...envRes);
+            envNextPath = null;
+          } else {
+            envs.push(...(envRes.items || envRes.environments || []));
+            envNextPath = envRes._links?.next?.href
+              ? this.stripApiPrefix(envRes._links.next.href)
+              : null;
+          }
         } catch {
           break;
         }
       }
 
-      normalized.push({ ...raw, tags: raw.tags || [], environments: envs });
+      normalized.push({
+        ...raw,
+        _id: raw._id || String(raw.id || key),
+        key,
+        name: raw.name || key,
+        tags: raw.tags || [],
+        environments: envs,
+      });
     }
     return normalized;
   }
@@ -623,11 +722,15 @@ export class LaunchDarklyClient {
       return all;
     }
 
-    type PaginatedFlags = {
-      items?: FeatureFlag[];
-      totalCount?: number;
-      _links?: { next?: { href: string } };
-    };
+    type PaginatedFlags =
+      | FeatureFlag[]
+      | {
+          items?: FeatureFlag[];
+          features?: FeatureFlag[];
+          results?: FeatureFlag[];
+          totalCount?: number;
+          _links?: { next?: { href: string } };
+        };
 
     const pageSize = 100;
     const query = new URLSearchParams({
@@ -656,7 +759,7 @@ export class LaunchDarklyClient {
     while (nextPath && pageCount < 25) {
       pageCount += 1;
       const res: PaginatedFlags = await this.liveFetch<PaginatedFlags>(nextPath);
-      const batch = res.items || [];
+      const batch = Array.isArray(res) ? res : res.items || res.features || res.results || [];
       for (const f of batch) {
         if (seen.has(f.key)) continue;
         seen.add(f.key);
@@ -670,8 +773,10 @@ export class LaunchDarklyClient {
         });
       }
 
-      if (res._links?.next?.href) {
-        const candidate = this.stripApiV2Prefix(res._links.next.href);
+      if (Array.isArray(res)) {
+        nextPath = null;
+      } else if (res._links?.next?.href) {
+        const candidate = this.stripApiPrefix(res._links.next.href);
         nextPath = candidate !== nextPath ? candidate : null;
       } else if (
         typeof res.totalCount === 'number' &&
@@ -728,10 +833,15 @@ export class LaunchDarklyClient {
     comment?: string
   ): Promise<FeatureFlag> {
     if (this.config.mode === 'sandbox') {
-      return sandboxEngine.semanticPatchFlag(projectKey, flagKey, environmentKey, instructions, comment);
+      return sandboxEngine.semanticPatchFlag(
+        projectKey,
+        flagKey,
+        environmentKey,
+        instructions,
+        comment
+      );
     }
 
-    // Translate sandbox-friendly compound instructions to standard LD API v2 semantic patch or JSON patch when live
     const payload: Record<string, unknown> = {
       instructions,
     };
@@ -742,7 +852,7 @@ export class LaunchDarklyClient {
       `/flags/${encodeURIComponent(projectKey)}/${encodeURIComponent(flagKey)}`,
       {
         method: 'PATCH',
-        contentType: 'application/json; domain-model=launchdarkly.semanticpatch',
+        contentType: SEMANTIC_PATCH_CONTENT_TYPE,
         body: payload,
       }
     );
@@ -821,7 +931,6 @@ export class LaunchDarklyClient {
     };
     const collected: Segment[] = [];
     const seen = new Set<string>();
-    // LaunchDarkly REST API v2 enforces limit <= 50 on GET /segments/{projectKey}/{environmentKey}
     let nextPath: string | null = `/segments/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}?limit=${safeLimit}`;
     let pages = 0;
 
@@ -839,7 +948,7 @@ export class LaunchDarklyClient {
           rules: s.rules || [],
         });
       }
-      const nextRaw = res._links?.next?.href ? this.stripApiV2Prefix(res._links.next.href) : null;
+      const nextRaw = res._links?.next?.href ? this.stripApiPrefix(res._links.next.href) : null;
       nextPath = nextRaw ? this.clampPathLimit(nextRaw, SEGMENTS_MAX_LIMIT) : null;
     }
 
@@ -905,7 +1014,11 @@ export class LaunchDarklyClient {
     };
   }
 
-  async deleteSegment(projectKey: string, environmentKey: string, segmentKey: string): Promise<void> {
+  async deleteSegment(
+    projectKey: string,
+    environmentKey: string,
+    segmentKey: string
+  ): Promise<void> {
     if (this.config.mode === 'sandbox') {
       sandboxEngine.deleteSegment(projectKey, environmentKey, segmentKey);
       return;
@@ -1005,7 +1118,7 @@ export class LaunchDarklyClient {
     const flag = params?.flagKey && params.flagKey !== 'all' ? params.flagKey.trim() : undefined;
     const kind = params?.kind && params.kind !== 'all' ? params.kind : undefined;
 
-    // Build LaunchDarkly resource specifier statements for POST /auditlog search
+    // Build resource specifier statements for POST /auditlog search
     let resources: string[] | null = null;
     let fallbackSpec: string | undefined = params?.spec?.trim() || undefined;
 
@@ -1078,10 +1191,15 @@ export class LaunchDarklyClient {
         items = res.items || [];
       } catch (err) {
         // Fallback to GET /auditlog?spec=... if POST search is restricted by token policy
-        if (err instanceof LaunchDarklyApiError && (err.status === 400 || err.status === 403 || err.status === 405)) {
+        if (
+          err instanceof FlagApiError &&
+          (err.status === 400 || err.status === 403 || err.status === 405)
+        ) {
           const getQs = new URLSearchParams(qs);
           if (fallbackSpec) getQs.set('spec', fallbackSpec);
-          const res = await this.liveFetch<{ items: AuditLogEntry[] }>(`/auditlog?${getQs.toString()}`);
+          const res = await this.liveFetch<{ items: AuditLogEntry[] }>(
+            `/auditlog?${getQs.toString()}`
+          );
           items = res.items || [];
         } else {
           throw err;
@@ -1145,7 +1263,7 @@ export class LaunchDarklyClient {
           before = oldest;
         }
       } catch {
-        // Gracefully degrade if token lacks auditlog scope or request fails
+        // Gracefully degrade if token lacks auditlog scope or provider uses different audit schema
         return {};
       }
     }

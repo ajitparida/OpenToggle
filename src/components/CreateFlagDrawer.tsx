@@ -1,7 +1,7 @@
 import { Plus, Trash2, X } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { VariationValue } from '../types/launchdarkly';
+import type { VariationValue } from '../types/featureFlags';
 import { slugifyKey } from '../utils/formatters';
 
 interface CreateFlagDrawerProps {

@@ -1,6 +1,8 @@
-const STORAGE_KEY_PREFIX = 'ld_pinned_envs:';
+const STORAGE_KEY_PREFIX = 'ft_pinned_envs:';
+const LEGACY_STORAGE_KEY_PREFIX = 'ld_pinned_envs:';
 const LEGACY_MAP_STORAGE_KEY = 'ld_pinned_envs_v1';
-const COOKIE_NAME = 'ld_pinned_envs';
+const COOKIE_NAME = 'ft_pinned_envs';
+const LEGACY_COOKIE_NAME = 'ld_pinned_envs';
 const COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 365; // 1 year
 const MAX_COOKIE_ENCODED_LENGTH = 3200;
 
@@ -34,11 +36,11 @@ export function getProjectPinnedStorageKey(projectId: string): string {
   return `${STORAGE_KEY_PREFIX}${projectId}`;
 }
 
-function readCookieMap(): PinnedEnvsMap {
+function readCookieByName(name: string): PinnedEnvsMap {
   if (typeof document === 'undefined') return {};
   try {
     const cookies = document.cookie ? document.cookie.split('; ') : [];
-    const prefix = `${COOKIE_NAME}=`;
+    const prefix = `${name}=`;
     const match = cookies.find((c) => c.startsWith(prefix));
     if (!match) return {};
     const encoded = match.slice(prefix.length);
@@ -49,10 +51,16 @@ function readCookieMap(): PinnedEnvsMap {
   }
 }
 
+function readCookieMap(): PinnedEnvsMap {
+  return {
+    ...readCookieByName(LEGACY_COOKIE_NAME),
+    ...readCookieByName(COOKIE_NAME),
+  };
+}
+
 function writeCookieMap(map: PinnedEnvsMap, priorityProjectId?: string): void {
   if (typeof document === 'undefined') return;
   try {
-    // Keep cookie compact under the 4KB browser limit while prioritizing the active project
     const entries = Object.entries(map);
     if (priorityProjectId && map[priorityProjectId]) {
       entries.sort(([a], [b]) => (a === priorityProjectId ? -1 : b === priorityProjectId ? 1 : 0));
@@ -89,11 +97,6 @@ function readLegacyLocalMap(): PinnedEnvsMap {
   }
 }
 
-/**
- * Loads persisted pinned environment keys for a specific project ID.
- * Checks per-project localStorage (`ld_pinned_envs:<projectId>`) first,
- * then falls back to optional fallback key (e.g. project key), legacy map, and cookie.
- */
 export function loadProjectPinnedEnvs(
   projectId: string,
   fallbackProjectKey?: string
@@ -105,16 +108,18 @@ export function loadProjectPinnedEnvs(
       (id): id is string => Boolean(id && id.trim())
     );
 
-    // 1. Check dedicated per-project localStorage key first
-    for (const id of candidateIds) {
-      try {
-        const raw = window.localStorage.getItem(getProjectPinnedStorageKey(id));
-        if (raw) {
-          const parsed = sanitizeEnvList(JSON.parse(raw));
-          if (parsed.length > 0) return parsed;
+    // 1. Check dedicated per-project localStorage key first (generic then legacy prefix)
+    for (const prefix of [STORAGE_KEY_PREFIX, LEGACY_STORAGE_KEY_PREFIX]) {
+      for (const id of candidateIds) {
+        try {
+          const raw = window.localStorage.getItem(`${prefix}${id}`);
+          if (raw) {
+            const parsed = sanitizeEnvList(JSON.parse(raw));
+            if (parsed.length > 0) return parsed;
+          }
+        } catch {
+          // Ignore malformed storage entry
         }
-      } catch {
-        // Ignore malformed storage entry
       }
     }
 
@@ -137,10 +142,6 @@ export function loadProjectPinnedEnvs(
   return null;
 }
 
-/**
- * Persists pinned environment keys to localStorage keyed by project ID
- * (`ld_pinned_envs:<projectId>`) and syncs the compact cookie backup.
- */
 export function saveProjectPinnedEnvs(
   projectId: string,
   envKeys: string[],
@@ -170,16 +171,18 @@ export function loadPinnedEnvsMap(): PinnedEnvsMap {
 
   const combined: PinnedEnvsMap = { ...cookieMap, ...readLegacyLocalMap() };
   try {
-    for (let i = 0; i < window.localStorage.length; i += 1) {
-      const key = window.localStorage.key(i);
-      if (!key || !key.startsWith(STORAGE_KEY_PREFIX)) continue;
-      const projId = key.slice(STORAGE_KEY_PREFIX.length);
-      if (!projId) continue;
-      const raw = window.localStorage.getItem(key);
-      if (!raw) continue;
-      const parsed = sanitizeEnvList(JSON.parse(raw));
-      if (parsed.length > 0) {
-        combined[projId] = parsed;
+    for (const prefix of [LEGACY_STORAGE_KEY_PREFIX, STORAGE_KEY_PREFIX]) {
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const key = window.localStorage.key(i);
+        if (!key || !key.startsWith(prefix)) continue;
+        const projId = key.slice(prefix.length);
+        if (!projId) continue;
+        const raw = window.localStorage.getItem(key);
+        if (!raw) continue;
+        const parsed = sanitizeEnvList(JSON.parse(raw));
+        if (parsed.length > 0) {
+          combined[projId] = parsed;
+        }
       }
     }
   } catch {

@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { FeatureFlag } from '../types/launchdarkly';
+import type { FeatureFlag } from '../types/featureFlags';
 import { getVariationColorDot, normalizeHexColor } from '../utils/formatters';
 
 interface CommandPaletteModalProps {
@@ -232,8 +232,8 @@ export function CommandPaletteModal({ onCreateFlag }: CommandPaletteModalProps) 
         id: 'action:install-sdk',
         group: 'Actions',
         label: 'Install SDK / Connect API key',
-        sublabel: 'Configure LaunchDarkly REST API token or copy SDK snippets',
-        keywords: 'sdk api key token connect install',
+        sublabel: 'Configure flag provider API key or copy SDK snippets',
+        keywords: 'sdk api key token connect install provider',
         icon: 'action',
         action: () => {
           close();

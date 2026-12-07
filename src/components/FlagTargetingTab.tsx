@@ -27,7 +27,7 @@ import type {
   Rollout,
   Segment,
   TargetingRule,
-} from '../types/launchdarkly';
+} from '../types/featureFlags';
 import {
   diffFlagEnvironmentConfig,
   formatVariationValue,
@@ -1664,7 +1664,7 @@ export function FlagTargetingTab({
               {!defaultRuleCollapsed && (
                 <div className="p-4 space-y-3">
                   {!editingDefaultRule ? (
-                    /* Clean LaunchDarkly Serve Summary matching Screenshot 3 */
+                    /* Clean Serve Summary */
                     <div className="flex flex-wrap items-center gap-3 text-sm">
                       <span className="font-medium text-slate-600 dark:text-slate-400">Serve</span>
                       {draft.fallthrough.rollout ? (
@@ -1755,7 +1755,7 @@ export function FlagTargetingTab({
           </div>
 
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            If LaunchDarkly is unreachable, SDKs will serve the default defined in your code.
+            If the flag provider is unreachable, SDKs will serve the default defined in your code.
           </p>
         </div>
       )}

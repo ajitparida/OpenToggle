@@ -1,21 +1,23 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { LaunchDarklyClient } from '../services/ldApiClient';
+import { buildDefaultProviderConfig } from '../config/providers';
+import { FeatureFlagClient } from '../services/flagApiClient';
 import { sandboxEngine } from '../services/sandboxEngine';
 import type {
   ApiHealthResult,
   ApiLatencySample,
+  ApiRegion,
   CallerIdentity,
   Environment,
   ExtendDurationDays,
-  LDRegion,
   NavSection,
   PendingChangeReview,
   Project,
+  ProviderConnectionConfig,
   RateLimitInfo,
   SessionDurationDays,
   ToastItem,
   WorkspaceMode,
-} from '../types/launchdarkly';
+} from '../types/featureFlags';
 import {
   loadPinnedEnvsMap,
   loadProjectPinnedEnvs,
@@ -40,7 +42,8 @@ const SANDBOX_IDENTITY: CallerIdentity = {
 
 interface WorkspaceContextValue {
   mode: WorkspaceMode;
-  region: LDRegion;
+  region: ApiRegion;
+  providerConfig: ProviderConnectionConfig;
   sessionRestoring: boolean;
   sessionExpiresAt: number | null;
   sessionMaxExpiresAt: number | null;
@@ -54,7 +57,7 @@ interface WorkspaceContextValue {
   apiHealthChecking: boolean;
   browserOffline: boolean;
   checkApiHealthNow: () => Promise<void>;
-  client: LaunchDarklyClient;
+  client: FeatureFlagClient;
   theme: 'light' | 'dark';
   toggleTheme: () => void;
 
@@ -93,7 +96,7 @@ interface WorkspaceContextValue {
   openConnectionModal: (tab?: 'api' | 'sdk') => void;
   connectLiveApi: (
     apiKey: string,
-    region: LDRegion,
+    provider: ProviderConnectionConfig,
     rememberDays?: SessionDurationDays
   ) => Promise<void>;
   extendLiveSession: (rememberDays: ExtendDurationDays) => Promise<void>;
@@ -116,7 +119,7 @@ interface WorkspaceContextValue {
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
 const DEFAULT_REMEMBER_DAYS: SessionDurationDays = 1;
-const SESSION_SYNC_CHANNEL = 'ld_console_session_sync';
+const SESSION_SYNC_CHANNEL = 'ft_console_session_sync';
 
 type SessionSyncMessage =
   | {
@@ -127,7 +130,8 @@ type SessionSyncMessage =
   | {
       type: 'SESSION_UPDATED';
       senderId: string;
-      region: LDRegion;
+      region: ApiRegion;
+      provider: ProviderConnectionConfig;
       rememberDays: SessionDurationDays;
       expiresAt: number | null;
       maxExpiresAt: number | null;
@@ -140,7 +144,10 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   const { pushToast, dismissToast } = useToastActions();
 
   const [mode, setMode] = useState<WorkspaceMode>('sandbox');
-  const [region, setRegion] = useState<LDRegion>('us');
+  const [providerConfig, setProviderConfig] = useState<ProviderConnectionConfig>(() =>
+    buildDefaultProviderConfig('rest-v2', 'us')
+  );
+  const [region, setRegion] = useState<ApiRegion>('us');
   const [sessionRestoring, setSessionRestoring] = useState<boolean>(true);
   const [sessionVersion, setSessionVersion] = useState<number>(0);
   const [sessionExpiresAt, setSessionExpiresAt] = useState<number | null>(null);
@@ -211,16 +218,20 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   }, []);
 
   const resetToSandboxLocal = useCallback(() => {
+    const defaultProvider = buildDefaultProviderConfig('rest-v2', 'us');
     sealedSessionRef.current = undefined;
     queryCache.clear();
     clientRef.current.updateConfig({
       mode: 'sandbox',
-      region: 'us',
+      region: defaultProvider.region,
+      provider: defaultProvider,
       sealedSession: undefined,
       onRateLimit: (info) => setRateLimit(info),
       onApiLatency: recordApiLatency,
     });
     setMode('sandbox');
+    setProviderConfig(defaultProvider);
+    setRegion(defaultProvider.region);
     setSessionExpiresAt(null);
     setSessionMaxExpiresAt(null);
     setSessionIdleExpiresAt(null);
@@ -253,19 +264,20 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         type: 'error',
         title: isMissingSecret
           ? 'SESSION_SECRET not configured on server'
-          : 'LaunchDarkly session expired',
+          : 'Provider session expired',
         description: isMissingSecret
-          ? 'Temporary in-memory key reset after a serverless restart. Add SESSION_SECRET in Vercel Project Settings → Environment Variables and redeploy.'
-          : 'Please reconnect your LaunchDarkly Access Token to continue in live mode.',
+          ? 'Temporary in-memory key reset after a serverless restart. Add SESSION_SECRET in your server environment variables and redeploy.'
+          : 'Please reconnect your provider API key to continue in live mode.',
       });
     },
     [resetToSandboxLocal, postSessionSync, pushToast]
   );
 
-  const clientRef = useRef<LaunchDarklyClient>(
-    new LaunchDarklyClient({
+  const clientRef = useRef<FeatureFlagClient>(
+    new FeatureFlagClient({
       mode: 'sandbox',
       region: 'us',
+      provider: buildDefaultProviderConfig('rest-v2', 'us'),
       onRateLimit: (info) => setRateLimit(info),
       onSessionExpired: handleSessionExpired,
       onSessionRefreshed: handleSessionRefreshed,
@@ -276,6 +288,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   clientRef.current.updateConfig({
     mode,
     region,
+    provider: providerConfig,
     sealedSession: sealedSessionRef.current,
     onRateLimit: (info) => setRateLimit(info),
     onSessionExpired: mode === 'live' ? handleSessionExpired : undefined,
@@ -312,10 +325,13 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       } else if (data.type === 'SESSION_UPDATED') {
         sessionExpiredNotifiedRef.current = false;
         sealedSessionRef.current = data.sealedSession;
+        const nextProvider =
+          data.provider || buildDefaultProviderConfig('rest-v2', data.region);
         queryCache.clear();
         clientRef.current.updateConfig({
           mode: 'live',
-          region: data.region,
+          region: nextProvider.region,
+          provider: nextProvider,
           sealedSession: data.sealedSession,
           onRateLimit: (rl) => setRateLimit(rl),
           onSessionExpired: handleSessionExpired,
@@ -323,7 +339,8 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
           onApiLatency: recordApiLatency,
         });
         setRecentApiLatencies([]);
-        setRegion(data.region);
+        setProviderConfig(nextProvider);
+        setRegion(nextProvider.region);
         setMode('live');
         setSessionExpiresAt(data.expiresAt);
         setSessionMaxExpiresAt(data.maxExpiresAt);
@@ -353,12 +370,15 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         if (cancelled) return;
         setPersistentSecretConfigured(info.persistentSecretConfigured);
 
-        if (info.connected && info.region) {
+        if (info.connected && (info.provider || info.region)) {
+          const restoredProvider =
+            info.provider || buildDefaultProviderConfig('rest-v2', info.region || 'us');
           sessionExpiredNotifiedRef.current = false;
           sealedSessionRef.current = info.sealedSession;
           clientRef.current.updateConfig({
             mode: 'live',
-            region: info.region,
+            region: restoredProvider.region,
+            provider: restoredProvider,
             sealedSession: info.sealedSession,
             onRateLimit: (rl) => setRateLimit(rl),
             onSessionExpired: handleSessionExpired,
@@ -366,13 +386,14 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
             onApiLatency: recordApiLatency,
           });
           setRecentApiLatencies([]);
-          setRegion(info.region);
+          setProviderConfig(restoredProvider);
+          setRegion(restoredProvider.region);
           setMode('live');
           setSessionExpiresAt(info.expiresAt ?? null);
           setSessionMaxExpiresAt(info.maxExpiresAt ?? null);
           setSessionIdleExpiresAt(info.idleExpiresAt ?? null);
           setSessionRememberDays(info.rememberDays ?? DEFAULT_REMEMBER_DAYS);
-          setCallerIdentity(info.callerIdentity ?? { tokenName: 'Connected Access Token' });
+          setCallerIdentity(info.callerIdentity ?? { tokenName: 'Connected API Key' });
         } else if (
           info.reason === 'revoked' ||
           info.reason === 'expired' ||
@@ -384,11 +405,11 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
               info.reason === 'secret_missing'
                 ? 'SESSION_SECRET not configured on server'
                 : info.reason === 'revoked'
-                  ? 'Saved token was revoked'
-                  : 'Saved LaunchDarkly session expired',
+                  ? 'Saved API key was revoked'
+                  : 'Saved provider session expired',
             description:
               info.reason === 'secret_missing'
-                ? 'Temporary encryption key reset after a serverless restart. Add SESSION_SECRET in Vercel Settings → Environment Variables and redeploy.'
+                ? 'Temporary encryption key reset after a serverless restart. Add SESSION_SECRET in your server environment variables and redeploy.'
                 : 'Switched to Sandbox Mode. Open Connect API to sign in again.',
           });
         }
@@ -435,7 +456,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Periodic LaunchDarkly REST API health polling (single app-wide poller across all tabs)
+  // Periodic provider REST API health polling (single app-wide poller across all tabs)
   useEffect(() => {
     if (sessionRestoring) return undefined;
 
@@ -701,30 +722,33 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   const connectLiveApi = useCallback(
     async (
       newApiKey: string,
-      newRegion: LDRegion,
+      newProvider: ProviderConnectionConfig,
       rememberDays: SessionDurationDays = DEFAULT_REMEMBER_DAYS
     ) => {
       const trimmed = newApiKey.trim();
       if (!trimmed) {
-        throw new Error('Please enter a LaunchDarkly Personal or Service Access Token.');
+        throw new Error('Please enter a valid provider API key or access token.');
       }
-      const sessionInfo = await clientRef.current.createSession(trimmed, newRegion, rememberDays);
+      const sessionInfo = await clientRef.current.createSession(trimmed, newProvider, rememberDays);
+      const resolvedProvider = sessionInfo.provider || newProvider;
       sessionExpiredNotifiedRef.current = false;
       sealedSessionRef.current = sessionInfo.sealedSession;
       queryCache.clear();
       clientRef.current.updateConfig({
         mode: 'live',
-        region: newRegion,
+        region: resolvedProvider.region,
+        provider: resolvedProvider,
         sealedSession: sessionInfo.sealedSession,
         onRateLimit: (info) => setRateLimit(info),
         onSessionExpired: handleSessionExpired,
         onSessionRefreshed: handleSessionRefreshed,
         onApiLatency: recordApiLatency,
       });
-      const resolvedIdentity = sessionInfo.callerIdentity ?? { tokenName: 'Connected Access Token' };
+      const resolvedIdentity = sessionInfo.callerIdentity ?? { tokenName: 'Connected API Key' };
       const resolvedRememberDays = sessionInfo.rememberDays ?? rememberDays;
       setRecentApiLatencies([]);
-      setRegion(newRegion);
+      setProviderConfig(resolvedProvider);
+      setRegion(resolvedProvider.region);
       setMode('live');
       setSessionExpiresAt(sessionInfo.expiresAt ?? null);
       setSessionMaxExpiresAt(sessionInfo.maxExpiresAt ?? null);
@@ -740,7 +764,8 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       postSessionSync({
         type: 'SESSION_UPDATED',
         senderId: tabIdRef.current,
-        region: newRegion,
+        region: resolvedProvider.region,
+        provider: resolvedProvider,
         rememberDays: resolvedRememberDays,
         expiresAt: sessionInfo.expiresAt ?? null,
         maxExpiresAt: sessionInfo.maxExpiresAt ?? null,
@@ -756,7 +781,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
 
       pushToast({
         type: 'success',
-        title: 'Connected to LaunchDarkly API',
+        title: `Connected to ${resolvedProvider.providerName || 'Provider API'}`,
         description: sessionInfo.callerIdentity?.email
           ? `${sessionInfo.callerIdentity.email} · ${durationSummary}`
           : durationSummary,
@@ -770,10 +795,11 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       const sessionInfo = await clientRef.current.extendSession(extendDays);
       sessionExpiredNotifiedRef.current = false;
       sealedSessionRef.current = sessionInfo.sealedSession;
-      const nextRegion = sessionInfo.region || region;
+      const nextProvider = sessionInfo.provider || providerConfig;
       clientRef.current.updateConfig({
         mode: 'live',
-        region: nextRegion,
+        region: nextProvider.region,
+        provider: nextProvider,
         sealedSession: sessionInfo.sealedSession,
         onRateLimit: (info) => setRateLimit(info),
         onSessionExpired: handleSessionExpired,
@@ -781,6 +807,8 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         onApiLatency: recordApiLatency,
       });
       const resolvedRememberDays = sessionInfo.rememberDays ?? extendDays;
+      setProviderConfig(nextProvider);
+      setRegion(nextProvider.region);
       setSessionExpiresAt(sessionInfo.expiresAt ?? null);
       setSessionMaxExpiresAt(sessionInfo.maxExpiresAt ?? null);
       setSessionIdleExpiresAt(sessionInfo.idleExpiresAt ?? null);
@@ -793,7 +821,8 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       postSessionSync({
         type: 'SESSION_UPDATED',
         senderId: tabIdRef.current,
-        region: nextRegion,
+        region: nextProvider.region,
+        provider: nextProvider,
         rememberDays: resolvedRememberDays,
         expiresAt: sessionInfo.expiresAt ?? null,
         maxExpiresAt: sessionInfo.maxExpiresAt ?? null,
@@ -805,10 +834,18 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       pushToast({
         type: 'success',
         title: `Session extended by ${extendDays} day${extendDays === 1 ? '' : 's'}`,
-        description: 'Encrypted HttpOnly session cookie refreshed without re-entering your token.',
+        description: 'Encrypted HttpOnly session cookie refreshed without re-entering your API key.',
       });
     },
-    [region, callerIdentity, handleSessionExpired, handleSessionRefreshed, recordApiLatency, postSessionSync, pushToast]
+    [
+      providerConfig,
+      callerIdentity,
+      handleSessionExpired,
+      handleSessionRefreshed,
+      recordApiLatency,
+      postSessionSync,
+      pushToast,
+    ]
   );
 
   const disconnectToSandbox = useCallback(async () => {
@@ -959,6 +996,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     () => ({
       mode,
       region,
+      providerConfig,
       sessionRestoring,
       sessionExpiresAt,
       sessionMaxExpiresAt,
@@ -1021,6 +1059,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     [
       mode,
       region,
+      providerConfig,
       sessionRestoring,
       sessionExpiresAt,
       sessionMaxExpiresAt,

@@ -1,8 +1,42 @@
-export type LDRegion = 'us' | 'eu';
+export type ApiRegion = 'us' | 'eu' | 'custom';
+export type ProviderId = 'rest-v2' | 'flagsmith' | 'unleash' | 'growthbook' | 'split' | 'custom';
+export type AuthHeaderName = 'Authorization' | 'X-API-Key' | 'Api-Key' | 'X-Auth-Token';
+export type AuthScheme = 'raw' | 'Bearer' | 'Token' | 'Api-Key';
+
 export type WorkspaceMode = 'sandbox' | 'live';
 export type NavSection = 'flags' | 'segments' | 'contexts' | 'audit' | 'projects';
 export type SessionDurationDays = 0 | 1 | 7 | 30;
 export type ExtendDurationDays = 1 | 7 | 30;
+
+export interface ProviderConnectionConfig {
+  providerId: ProviderId;
+  providerName?: string;
+  region: ApiRegion;
+  apiBaseUrl: string;
+  apiPathPrefix: string;
+  authHeaderName: AuthHeaderName;
+  authScheme: AuthScheme;
+  apiVersionHeader?: string;
+  apiVersionValue?: string;
+}
+
+export interface ProviderPreset {
+  id: ProviderId;
+  name: string;
+  shortName: string;
+  description: string;
+  supportsRegions: boolean;
+  defaultBaseUrl: string;
+  euBaseUrl?: string;
+  defaultPathPrefix: string;
+  defaultAuthHeaderName: AuthHeaderName;
+  defaultAuthScheme: AuthScheme;
+  defaultApiVersionHeader?: string;
+  defaultApiVersionValue?: string;
+  tokenPlaceholder: string;
+  tokenHelpText: string;
+  docsHint: string;
+}
 
 export interface CallerIdentity {
   accountId?: string;
@@ -18,7 +52,8 @@ export interface CallerIdentity {
 
 export interface SessionInfo {
   connected: boolean;
-  region?: LDRegion;
+  region?: ApiRegion;
+  provider?: ProviderConnectionConfig;
   rememberDays?: SessionDurationDays;
   expiresAt?: number | null;
   maxExpiresAt?: number | null;
@@ -40,7 +75,9 @@ export type ApiHealthStatus = 'checking' | 'operational' | 'degraded' | 'unautho
 export interface ApiHealthResult {
   ok: boolean;
   status: Exclude<ApiHealthStatus, 'checking'>;
-  region: LDRegion;
+  providerId?: ProviderId;
+  providerName?: string;
+  region: ApiRegion;
   host: string;
   endpoint: string;
   authenticated: boolean;

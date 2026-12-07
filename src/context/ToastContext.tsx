@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
-import type { ToastItem } from '../types/launchdarkly';
+import type { ToastItem } from '../types/featureFlags';
 
 interface ToastActionsValue {
   pushToast: (toast: Omit<ToastItem, 'id'>) => void;

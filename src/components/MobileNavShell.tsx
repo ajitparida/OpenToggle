@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { NavSection } from '../types/launchdarkly';
+import type { NavSection } from '../types/featureFlags';
 import { getInitials } from '../utils/formatters';
 import { ApiStatusIndicator } from './ApiStatusIndicator';
 
@@ -41,7 +41,7 @@ export function MobileTopHeader({
 }: MobileTopHeaderProps) {
   const {
     mode,
-    region,
+    providerConfig,
     theme,
     toggleTheme,
     callerIdentity,
@@ -246,7 +246,7 @@ export function MobileTopHeader({
                     <KeyRound className="w-4 h-4" />
                     <span>
                       {mode === 'live'
-                        ? `Live API (${region.toUpperCase()}) & SDKs`
+                        ? `${providerConfig.providerName} & SDKs`
                         : 'Connect API / Install SDK'}
                     </span>
                   </span>
@@ -262,7 +262,8 @@ export function MobileTopHeader({
                         {callerIdentity?.firstName || callerIdentity?.tokenName || 'Workspace User'}
                       </div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {callerIdentity?.email || (mode === 'live' ? 'Live LaunchDarkly' : 'Sandbox Mode')}
+                        {callerIdentity?.email ||
+                          (mode === 'live' ? providerConfig.providerName : 'Sandbox Mode')}
                       </div>
                     </div>
                   </div>

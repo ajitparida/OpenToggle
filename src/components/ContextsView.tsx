@@ -2,7 +2,7 @@ import { AlertCircle, Plus, RefreshCw, Search, Users, X } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { sandboxEngine } from '../services/sandboxEngine';
-import type { ContextInstance, FeatureFlag, Segment } from '../types/launchdarkly';
+import type { ContextInstance, FeatureFlag, Segment } from '../types/featureFlags';
 import {
   formatRelativeTime,
   getVariationColorDot,

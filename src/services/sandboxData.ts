@@ -4,7 +4,7 @@ import type {
   FeatureFlag,
   Project,
   Segment,
-} from '../types/launchdarkly';
+} from '../types/featureFlags';
 
 const now = Date.now();
 const hour = 3600 * 1000;

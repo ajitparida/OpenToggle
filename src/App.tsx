@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
+import { Component, Suspense, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import { FlagsListView } from './components/FlagsListView';
 import { MobileBottomTabBar, MobileTopHeader } from './components/MobileNavShell';
 import { SessionExpiryBanner } from './components/SessionExpiryBanner';
@@ -7,36 +7,37 @@ import { ToastContainer } from './components/ToastContainer';
 import { TopBar } from './components/TopBar';
 import { useWorkspace, WorkspaceProvider } from './context/WorkspaceContext';
 import { hasOpenModalDialog, isEditableTarget } from './utils/keyboard';
+import { isDynamicImportError, lazyWithRetry } from './utils/lazyWithRetry';
 
-// Code-split secondary views and heavy drawers/modals so initial paint stays fast
-const FlagDetailView = lazy(() =>
+// Code-split secondary views and heavy drawers/modals with retry + stale-chunk recovery
+const FlagDetailView = lazyWithRetry(() =>
   import('./components/FlagDetailView').then((m) => ({ default: m.FlagDetailView }))
 );
-const SegmentsView = lazy(() =>
+const SegmentsView = lazyWithRetry(() =>
   import('./components/SegmentsView').then((m) => ({ default: m.SegmentsView }))
 );
-const ContextsView = lazy(() =>
+const ContextsView = lazyWithRetry(() =>
   import('./components/ContextsView').then((m) => ({ default: m.ContextsView }))
 );
-const AuditLogView = lazy(() =>
+const AuditLogView = lazyWithRetry(() =>
   import('./components/AuditLogView').then((m) => ({ default: m.AuditLogView }))
 );
-const ProjectsEnvsView = lazy(() =>
+const ProjectsEnvsView = lazyWithRetry(() =>
   import('./components/ProjectsEnvsView').then((m) => ({ default: m.ProjectsEnvsView }))
 );
-const CommandPaletteModal = lazy(() =>
+const CommandPaletteModal = lazyWithRetry(() =>
   import('./components/CommandPaletteModal').then((m) => ({ default: m.CommandPaletteModal }))
 );
-const CreateFlagDrawer = lazy(() =>
+const CreateFlagDrawer = lazyWithRetry(() =>
   import('./components/CreateFlagDrawer').then((m) => ({ default: m.CreateFlagDrawer }))
 );
-const ConnectionModal = lazy(() =>
+const ConnectionModal = lazyWithRetry(() =>
   import('./components/ConnectionModal').then((m) => ({ default: m.ConnectionModal }))
 );
-const ReviewSaveModal = lazy(() =>
+const ReviewSaveModal = lazyWithRetry(() =>
   import('./components/ReviewSaveModal').then((m) => ({ default: m.ReviewSaveModal }))
 );
-const KeyboardShortcutsModal = lazy(() =>
+const KeyboardShortcutsModal = lazyWithRetry(() =>
   import('./components/KeyboardShortcutsModal').then((m) => ({ default: m.KeyboardShortcutsModal }))
 );
 
@@ -70,24 +71,33 @@ class ViewErrorBoundary extends Component<ViewErrorBoundaryProps, ViewErrorBound
 
   render() {
     if (this.state.error) {
+      const chunkError = isDynamicImportError(this.state.error);
       return (
         <div className="p-6 max-w-3xl mx-auto w-full">
           <div className="p-5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 flex flex-wrap items-center justify-between gap-4">
             <div className="space-y-1 min-w-0">
               <div className="text-sm font-semibold text-red-800 dark:text-red-200">
-                Unable to render this view
+                {chunkError ? 'App updated — reload required' : 'Unable to render this view'}
               </div>
               <p className="text-xs text-red-700 dark:text-red-300 break-words">
-                {this.state.error.message || 'An unexpected rendering error occurred.'}
+                {chunkError
+                  ? 'This view module could not be loaded (often after a server update or brief connection drop). Reload the page to fetch the latest version.'
+                  : this.state.error.message || 'An unexpected rendering error occurred.'}
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => this.setState({ error: null })}
+                onClick={() => {
+                  if (chunkError) {
+                    window.location.reload();
+                  } else {
+                    this.setState({ error: null });
+                  }
+                }}
                 className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-800 text-xs font-medium text-red-800 dark:text-red-200"
               >
-                Retry
+                {chunkError ? 'Reload page' : 'Retry'}
               </button>
               {this.props.onReset && (
                 <button

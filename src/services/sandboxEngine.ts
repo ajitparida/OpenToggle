@@ -16,7 +16,7 @@ import type {
   SemanticPatchInstruction,
   TargetingRule,
   Variation,
-} from '../types/launchdarkly';
+} from '../types/featureFlags';
 import { createInitialSandboxData } from './sandboxData';
 
 function uid(prefix: string): string {

@@ -1,7 +1,7 @@
 import { Archive, ArchiveRestore, Check, Copy, Save, Trash2 } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { FeatureFlag, JsonPatchOp } from '../types/launchdarkly';
+import type { FeatureFlag, JsonPatchOp } from '../types/featureFlags';
 import { slugifyKey } from '../utils/formatters';
 
 interface FlagSettingsTabProps {
@@ -11,8 +11,15 @@ interface FlagSettingsTabProps {
 }
 
 export function FlagSettingsTab({ flag, onFlagUpdated, onFlagDeleted }: FlagSettingsTabProps) {
-  const { client, activeProject, activeEnvironment, requestReviewAndSave, pushToast, bumpDataVersion } =
-    useWorkspace();
+  const {
+    client,
+    providerConfig,
+    activeProject,
+    activeEnvironment,
+    requestReviewAndSave,
+    pushToast,
+    bumpDataVersion,
+  } = useWorkspace();
 
   const [name, setName] = useState(flag.name);
   const [description, setDescription] = useState(flag.description || '');
@@ -149,22 +156,35 @@ export function FlagSettingsTab({ flag, onFlagUpdated, onFlagDeleted }: FlagSett
   };
 
   const defaultVal = JSON.stringify(flag.variations[flag.variations.length - 1]?.value ?? false);
+  const apiBase = providerConfig.apiBaseUrl || 'https://api.example.com';
+  const apiPrefix = providerConfig.apiPathPrefix || '/api/v2';
+  const authValuePreview =
+    providerConfig.authScheme === 'raw'
+      ? 'YOUR_API_KEY'
+      : `${providerConfig.authScheme} YOUR_API_KEY`;
+  const curlVersionHeader =
+    providerConfig.apiVersionHeader && providerConfig.apiVersionValue
+      ? `\n  -H '${providerConfig.apiVersionHeader}: ${providerConfig.apiVersionValue}' \\`
+      : '';
+  const curlContentType =
+    providerConfig.providerId === 'rest-v2'
+      ? 'application/json; domain-model=launchdarkly.semanticpatch'
+      : 'application/json';
   const codeSnippets: Record<'react' | 'node' | 'curl', string> = {
-    react: `import { useFlags } from 'launchdarkly-react-client-sdk';
+    react: `import { useFlag } from '@openfeature/react-sdk';
 
 export function FeatureComponent() {
-  const flags = useFlags();
-  const value = flags['${flag.key}'] ?? ${defaultVal};
+  const { value } = useFlag('${flag.key}', ${defaultVal});
   return value ? <NewExperience /> : <LegacyExperience />;
 }`,
-    node: `const value = await ldClient.variation(
+    node: `const value = await flagClient.getObjectValue(
   '${flag.key}',
-  { kind: 'user', key: user.id, email: user.email },
-  ${defaultVal}
+  ${defaultVal},
+  { targetingKey: user.id, kind: 'user', email: user.email }
 );`,
-    curl: `curl -X PATCH 'https://app.launchdarkly.com/api/v2/flags/${activeProject?.key || 'default'}/${flag.key}' \\
-  -H 'Authorization: YOUR_ACCESS_TOKEN' \\
-  -H 'Content-Type: application/json; domain-model=launchdarkly.semanticpatch' \\
+    curl: `curl -X PATCH '${apiBase}${apiPrefix}/flags/${activeProject?.key || 'default'}/${flag.key}' \\
+  -H '${providerConfig.authHeaderName}: ${authValuePreview}' \\${curlVersionHeader}
+  -H 'Content-Type: ${curlContentType}' \\
   -d '{
     "environmentKey": "${activeEnvironment?.key || 'production'}",
     "comment": "Toggle flag via REST API",

@@ -10,7 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import React from 'react';
-import type { Environment, FeatureFlag } from '../types/launchdarkly';
+import type { Environment, FeatureFlag } from '../types/featureFlags';
 import {
   formatShortDate,
   formatVariationValue,

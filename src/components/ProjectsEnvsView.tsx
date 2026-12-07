@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { Environment, Project } from '../types/launchdarkly';
+import type { Environment, Project } from '../types/featureFlags';
 import { maskSecret, normalizeHexColor, slugifyKey } from '../utils/formatters';
 
 interface ProjectsEnvsViewProps {

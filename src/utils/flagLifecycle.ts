@@ -1,4 +1,4 @@
-import type { Environment, FeatureFlag } from '../types/launchdarkly';
+import type { Environment, FeatureFlag } from '../types/featureFlags';
 
 export type FlagLifecycleState = 'production' | 'staging' | 'draft' | 'archived';
 

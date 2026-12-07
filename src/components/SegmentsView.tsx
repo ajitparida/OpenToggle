@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { Clause, ClauseOperator, Segment, SegmentRule } from '../types/launchdarkly';
+import type { Clause, ClauseOperator, Segment, SegmentRule } from '../types/featureFlags';
 import { formatRelativeTime, slugifyKey } from '../utils/formatters';
 
 interface SegmentsViewProps {
