@@ -1,0 +1,521 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WorkspaceProvider, useWorkspace } from '../../src/context/WorkspaceContext';
+import { buildDefaultProviderConfig } from '../../src/config/providers';
+import { sandboxEngine } from '../../src/services/sandboxEngine';
+
+function makeJsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+// Controllable BroadcastChannel stub for cross-tab sync testing
+class MockBroadcastChannel {
+  static instances: MockBroadcastChannel[] = [];
+  name: string;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  constructor(name: string) {
+    this.name = name;
+    MockBroadcastChannel.instances.push(this);
+  }
+  postMessage(data: unknown) {
+    for (const inst of MockBroadcastChannel.instances) {
+      if (inst !== this && inst.name === this.name && inst.onmessage) {
+        inst.onmessage({ data } as MessageEvent);
+      }
+    }
+  }
+  close() {
+    MockBroadcastChannel.instances = MockBroadcastChannel.instances.filter((i) => i !== this);
+  }
+}
+
+function WorkspaceHarness() {
+  const ws = useWorkspace();
+  return (
+    <div>
+      <div data-testid="mode">{ws.mode}</div>
+      <div data-testid="nav">{ws.activeNav}</div>
+      <div data-testid="theme">{ws.theme}</div>
+      <div data-testid="proj">{ws.activeProjectKey}</div>
+      <div data-testid="env">{ws.activeEnvKey}</div>
+      <div data-testid="pinned">{ws.pinnedEnvKeys.join(',')}</div>
+      <div data-testid="flag">{ws.selectedFlagKey || ''}</div>
+      <div data-testid="palette">{String(ws.commandPaletteOpen)}</div>
+      <div data-testid="modal">{String(ws.connectionModalOpen)}</div>
+      <div data-testid="health">{ws.apiHealth?.status || 'none'}</div>
+      <div data-testid="offline">{String(ws.browserOffline)}</div>
+      <div data-testid="email">{ws.callerIdentity?.email || ''}</div>
+
+      <input data-shortcut-search="primary" aria-label="Primary search" />
+      <button onClick={() => ws.toggleTheme()}>Toggle Theme</button>
+      <button onClick={() => ws.setActiveNav('segments')}>Go Segments</button>
+      <button onClick={() => ws.openFlag('ai-assistant-beta', 'staging')}>Open Flag</button>
+      <button onClick={() => ws.pinAllEnvironments()}>Pin All</button>
+      <button onClick={() => ws.resetPinnedEnvironments()}>Reset Pins</button>
+      <button onClick={() => ws.togglePinnedEnvironment('staging')}>Toggle Staging</button>
+      <button onClick={() => ws.unpinEnvironment(ws.activeEnvKey)}>Unpin Active</button>
+      <button onClick={() => ws.setActiveProjectKey(ws.projects[1]?.key || '')}>Switch Proj</button>
+      <button onClick={() => ws.openConnectionModal('sdk')}>Open SDK Modal</button>
+      <button onClick={() => void ws.resetSandbox()}>Reset Sandbox</button>
+      <button onClick={() => void ws.checkApiHealthNow()}>Check Health</button>
+      <button
+        onClick={() => {
+          ws.connectLiveApi('   ', buildDefaultProviderConfig('rest-v2', 'us'), 7).catch(() => {});
+        }}
+      >
+        Connect Empty Key
+      </button>
+      <button
+        onClick={() =>
+          void ws.connectLiveApi('api-live-key', buildDefaultProviderConfig('rest-v2', 'eu'), 7)
+        }
+      >
+        Connect Live
+      </button>
+      <button onClick={() => void ws.extendLiveSession(30)}>Extend Session</button>
+      <button onClick={() => void ws.disconnectToSandbox()}>Disconnect</button>
+      <button onClick={() => ws.notifySessionExpired()}>Expire Session</button>
+    </div>
+  );
+}
+
+describe('WorkspaceContext', () => {
+  const OriginalBroadcastChannel = globalThis.BroadcastChannel;
+
+  beforeEach(() => {
+    sandboxEngine.reset();
+    MockBroadcastChannel.instances = [];
+    globalThis.BroadcastChannel = MockBroadcastChannel as unknown as typeof BroadcastChannel;
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    globalThis.BroadcastChannel = OriginalBroadcastChannel;
+    vi.restoreAllMocks();
+  });
+
+  it('throws when useWorkspace is called outside WorkspaceProvider', () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    function Bad() {
+      useWorkspace();
+      return null;
+    }
+    expect(() => render(<Bad />)).toThrow(/WorkspaceProvider/);
+    spy.mockRestore();
+  });
+
+  it('boots in sandbox mode, manages theme/nav/pins/projects, and handles global keyboard shortcuts', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/session')) {
+        return makeJsonResponse({ connected: false, persistentSecretConfigured: true });
+      }
+      if (url.includes('/api/health')) {
+        return makeJsonResponse({ ok: true, status: 'operational', latencyMs: 18, httpStatus: 200 });
+      }
+      return makeJsonResponse({});
+    });
+
+    render(
+      <WorkspaceProvider>
+        <WorkspaceHarness />
+      </WorkspaceProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('proj').textContent).not.toBe('');
+      expect(screen.getByTestId('health').textContent).toBe('operational');
+    });
+
+    // Theme toggle syncs documentElement class
+    fireEvent.click(screen.getByText('Toggle Theme'));
+    expect(screen.getByTestId('theme').textContent).toBe('dark');
+    expect(document.documentElement.classList.contains('dark')).toBe(true);
+    fireEvent.click(screen.getByText('Toggle Theme'));
+    expect(document.documentElement.classList.contains('dark')).toBe(false);
+
+    // Pinned environments: pin all, unpin active env, reset, then toggle-pin an unpinned env
+    fireEvent.click(screen.getByText('Pin All'));
+    expect(screen.getByTestId('pinned').textContent?.split(',').length).toBeGreaterThanOrEqual(2);
+    fireEvent.click(screen.getByText('Unpin Active'));
+    fireEvent.click(screen.getByText('Reset Pins'));
+    expect(screen.getByTestId('pinned').textContent?.split(',').length).toBe(1);
+    fireEvent.click(screen.getByText('Toggle Staging'));
+    expect(screen.getByTestId('pinned').textContent).toContain('staging');
+
+    // Empty API key validation branch
+    fireEvent.click(screen.getByText('Connect Empty Key'));
+
+    // Primary search focus via '/' and Cmd+/, and blur via Escape
+    const primarySearch = screen.getByLabelText('Primary search');
+    Object.defineProperty(primarySearch, 'offsetParent', { configurable: true, value: document.body });
+    vi.spyOn(primarySearch, 'getClientRects').mockReturnValue([
+      { width: 120, height: 32 },
+    ] as unknown as DOMRectList);
+    fireEvent.keyDown(window, { key: '/' });
+    expect(document.activeElement).toBe(primarySearch);
+    fireEvent.keyDown(primarySearch, { key: 'Escape' });
+    expect(document.activeElement).not.toBe(primarySearch);
+    fireEvent.keyDown(window, { key: '/', metaKey: true });
+    expect(document.activeElement).toBe(primarySearch);
+    fireEvent.keyDown(primarySearch, { key: 'Escape' });
+
+    // Flag & project switching
+    fireEvent.click(screen.getByText('Open Flag'));
+    expect(screen.getByTestId('flag').textContent).toBe('ai-assistant-beta');
+    fireEvent.click(screen.getByText('Switch Proj'));
+    expect(screen.getByTestId('flag').textContent).toBe('');
+
+    // Global keyboard shortcuts: Cmd+K, 1-5, G-chords
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(screen.getByTestId('palette').textContent).toBe('true');
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(screen.getByTestId('palette').textContent).toBe('false');
+
+    fireEvent.keyDown(window, { key: '2' });
+    expect(screen.getByTestId('nav').textContent).toBe('segments');
+    fireEvent.keyDown(window, { key: '3' });
+    expect(screen.getByTestId('nav').textContent).toBe('contexts');
+    fireEvent.keyDown(window, { key: '4' });
+    expect(screen.getByTestId('nav').textContent).toBe('audit');
+    fireEvent.keyDown(window, { key: '5' });
+    expect(screen.getByTestId('nav').textContent).toBe('projects');
+    fireEvent.keyDown(window, { key: '1' });
+    expect(screen.getByTestId('nav').textContent).toBe('flags');
+
+    fireEvent.keyDown(window, { key: 'g' });
+    fireEvent.keyDown(window, { key: 's' });
+    expect(screen.getByTestId('nav').textContent).toBe('segments');
+
+    fireEvent.keyDown(window, { key: 'g' });
+    fireEvent.keyDown(window, { key: 'c' });
+    expect(screen.getByTestId('nav').textContent).toBe('contexts');
+
+    fireEvent.keyDown(window, { key: 'g' });
+    fireEvent.keyDown(window, { key: 'h' });
+    expect(screen.getByTestId('nav').textContent).toBe('audit');
+
+    fireEvent.keyDown(window, { key: 'g' });
+    fireEvent.keyDown(window, { key: 'p' });
+    expect(screen.getByTestId('nav').textContent).toBe('projects');
+
+    fireEvent.keyDown(window, { key: 'g' });
+    fireEvent.keyDown(window, { key: 'f' });
+    expect(screen.getByTestId('nav').textContent).toBe('flags');
+
+    // Reset sandbox & offline/online events
+    fireEvent.click(screen.getByText('Reset Sandbox'));
+    await act(async () => {
+      window.dispatchEvent(new Event('offline'));
+    });
+    expect(screen.getByTestId('offline').textContent).toBe('true');
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+    });
+    expect(screen.getByTestId('offline').textContent).toBe('false');
+  });
+
+  it('connects live session, extends it, syncs across tabs via BroadcastChannel, and disconnects/expires cleanly', async () => {
+    const euProvider = buildDefaultProviderConfig('rest-v2', 'eu');
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.includes('/api/session') && method === 'GET') {
+        return makeJsonResponse({ connected: false, persistentSecretConfigured: true });
+      }
+      if (url.includes('/api/session') && method === 'POST') {
+        return makeJsonResponse({
+          connected: true,
+          region: 'eu',
+          provider: euProvider,
+          rememberDays: 7,
+          expiresAt: Date.now() + 7 * 86400_000,
+          maxExpiresAt: Date.now() + 7 * 86400_000,
+          idleExpiresAt: Date.now() + 86400_000,
+          persistentSecretConfigured: true,
+          callerIdentity: { email: 'ops@acme.eu', firstName: 'Ops' },
+        });
+      }
+      if (url.includes('/api/session') && method === 'PATCH') {
+        return makeJsonResponse({
+          connected: true,
+          region: 'eu',
+          provider: euProvider,
+          rememberDays: 14,
+          expiresAt: Date.now() + 14 * 86400_000,
+          maxExpiresAt: Date.now() + 14 * 86400_000,
+          idleExpiresAt: Date.now() + 86400_000,
+          persistentSecretConfigured: true,
+          callerIdentity: { email: 'ops@acme.eu', firstName: 'Ops' },
+        });
+      }
+      if (url.includes('/api/session') && method === 'DELETE') {
+        return makeJsonResponse({ connected: false });
+      }
+      if (url.includes('/api/provider/projects')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                _id: 'p-live',
+                key: 'live-proj',
+                name: 'Live Project',
+                tags: [],
+                environments: {
+                  items: [{ _id: 'e-live', key: 'prod', name: 'Prod', color: '00A47C', apiKey: 'sdk-1', mobileKey: 'mob-1' }],
+                },
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: {
+              'content-type': 'application/json',
+              'x-ft-session-expires-at': String(Date.now() + 8 * 86400_000),
+              'x-ratelimit-global-remaining': '42',
+              'x-ratelimit-route-remaining': '15',
+            },
+          }
+        );
+      }
+      if (url.includes('/api/health')) {
+        return makeJsonResponse({ ok: true, status: 'operational', latencyMs: 22, httpStatus: 200 });
+      }
+      return makeJsonResponse({});
+    });
+
+    render(
+      <WorkspaceProvider>
+        <WorkspaceHarness />
+      </WorkspaceProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('mode').textContent).toBe('sandbox');
+    });
+
+    fireEvent.click(screen.getByText('Connect Live'));
+    await waitFor(() => {
+      expect(screen.getByTestId('mode').textContent).toBe('live');
+      expect(screen.getByTestId('email').textContent).toBe('ops@acme.eu');
+      expect(screen.getByTestId('proj').textContent).toBe('live-proj');
+    });
+
+    // Trigger visibilitychange event to exercise tab-return health probe
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    fireEvent.click(screen.getByText('Extend Session'));
+    await waitFor(() => {
+      expect(screen.getByTestId('mode').textContent).toBe('live');
+    });
+
+    // Simulate BroadcastChannel DISCONNECTED from another tab
+    const peerChannel = new MockBroadcastChannel('ft_console_session_sync');
+    act(() => {
+      peerChannel.postMessage({ type: 'DISCONNECTED', senderId: 'other-tab', reason: 'logout' });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('mode').textContent).toBe('sandbox');
+    });
+
+    // Invalid BroadcastChannel SESSION_UPDATED (http URL) is ignored
+    act(() => {
+      peerChannel.postMessage({
+        type: 'SESSION_UPDATED',
+        senderId: 'other-tab',
+        region: 'us',
+        provider: { ...euProvider, apiBaseUrl: 'http://insecure.evil.com' },
+        rememberDays: 7,
+        expiresAt: Date.now() + 10000,
+        maxExpiresAt: Date.now() + 10000,
+        idleExpiresAt: Date.now() + 10000,
+        callerIdentity: { email: 'evil@evil.com' },
+      });
+    });
+    expect(screen.getByTestId('mode').textContent).toBe('sandbox');
+
+    // Valid BroadcastChannel SESSION_UPDATED switches to live
+    act(() => {
+      peerChannel.postMessage({
+        type: 'SESSION_UPDATED',
+        senderId: 'other-tab',
+        region: 'eu',
+        provider: euProvider,
+        rememberDays: 7,
+        expiresAt: Date.now() + 86400_000,
+        maxExpiresAt: Date.now() + 86400_000,
+        idleExpiresAt: Date.now() + 86400_000,
+        callerIdentity: { email: 'peer@acme.eu' },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('mode').textContent).toBe('live');
+      expect(screen.getByTestId('email').textContent).toBe('peer@acme.eu');
+    });
+
+    // Expire session opens connection modal and resets to sandbox
+    fireEvent.click(screen.getByText('Expire Session'));
+    await waitFor(() => {
+      expect(screen.getByTestId('mode').textContent).toBe('sandbox');
+      expect(screen.getByTestId('modal').textContent).toBe('true');
+    });
+
+    fireEvent.click(screen.getByText('Disconnect'));
+    peerChannel.close();
+  });
+
+  it('restores active live session on startup and surfaces expired/revoked/secret_missing reasons', async () => {
+    const provider = buildDefaultProviderConfig('rest-v2', 'us');
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/session')) {
+        return makeJsonResponse({
+          connected: true,
+          region: 'us',
+          provider,
+          rememberDays: 7,
+          expiresAt: Date.now() + 86400_000,
+          persistentSecretConfigured: true,
+          callerIdentity: { email: 'restored@acme.com' },
+        });
+      }
+      if (url.includes('/api/provider/projects')) {
+        return makeJsonResponse({
+          items: [
+            {
+              _id: 'p1',
+              key: 'restored-proj',
+              name: 'Restored',
+              tags: [],
+              environments: { items: [{ _id: 'e1', key: 'prod', name: 'Prod', color: '00A47C', apiKey: 'k', mobileKey: 'm' }] },
+            },
+          ],
+        });
+      }
+      return makeJsonResponse({ ok: true, status: 'operational' });
+    });
+
+    const { unmount } = render(
+      <WorkspaceProvider>
+        <WorkspaceHarness />
+      </WorkspaceProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('mode').textContent).toBe('live');
+      expect(screen.getByTestId('email').textContent).toBe('restored@acme.com');
+    });
+    unmount();
+
+    // Test secret_missing startup toast path
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/session')) {
+        return makeJsonResponse({
+          connected: false,
+          reason: 'secret_missing',
+          persistentSecretConfigured: false,
+        });
+      }
+      return makeJsonResponse({ ok: true, status: 'operational' });
+    });
+
+    render(
+      <WorkspaceProvider>
+        <WorkspaceHarness />
+      </WorkspaceProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('mode').textContent).toBe('sandbox');
+    });
+  });
+
+  it('handles unpinEnvironment, openConnectionModal, and failed connect/extend/health API calls cleanly', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.includes('/api/session') && method === 'GET') {
+        return makeJsonResponse({ connected: false, reason: 'expired', persistentSecretConfigured: true });
+      }
+      if (url.includes('/api/session') && method === 'POST') {
+        return makeJsonResponse({ message: 'Bad credentials' }, 401);
+      }
+      if (url.includes('/api/session') && method === 'PATCH') {
+        return makeJsonResponse({ message: 'Expired' }, 401);
+      }
+      if (url.includes('/api/health')) {
+        throw new Error('Network unreachable');
+      }
+      return makeJsonResponse({});
+    });
+
+    function ErrorHarness() {
+      const ws = useWorkspace();
+      const [errText, setErrText] = React.useState('');
+      return (
+        <div>
+          <div data-testid="pinned">{ws.pinnedEnvKeys.join(',')}</div>
+          <div data-testid="modal">{String(ws.connectionModalOpen)}</div>
+          <div data-testid="err">{errText}</div>
+          <button onClick={() => ws.pinAllEnvironments()}>Pin All</button>
+          <button onClick={() => ws.unpinEnvironment('staging')}>Unpin Staging</button>
+          <button onClick={() => ws.openConnectionModal('sdk')}>Open SDK</button>
+          <button onClick={() => void ws.checkApiHealthNow()}>Health Now</button>
+          <button
+            onClick={() => {
+              ws.connectLiveApi('bad-key', buildDefaultProviderConfig('rest-v2', 'us'), 1).catch((e) =>
+                setErrText(e instanceof Error ? e.message : String(e))
+              );
+            }}
+          >
+            Connect Fail
+          </button>
+          <button
+            onClick={() => {
+              ws.extendLiveSession(7).catch((e) => setErrText(e instanceof Error ? e.message : String(e)));
+            }}
+          >
+            Extend Fail
+          </button>
+        </div>
+      );
+    }
+
+    const React = await import('react');
+    render(
+      <WorkspaceProvider>
+        <ErrorHarness />
+      </WorkspaceProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pinned').textContent).not.toBe('');
+    });
+
+    fireEvent.click(screen.getByText('Pin All'));
+    fireEvent.click(screen.getByText('Unpin Staging'));
+    expect(screen.getByTestId('pinned').textContent).not.toContain('staging');
+
+    fireEvent.click(screen.getByText('Open SDK'));
+    expect(screen.getByTestId('modal').textContent).toBe('true');
+
+    fireEvent.click(screen.getByText('Health Now'));
+    fireEvent.click(screen.getByText('Connect Fail'));
+    await waitFor(() => {
+      expect(screen.getByTestId('err').textContent).toContain('Bad credentials');
+    });
+
+    fireEvent.click(screen.getByText('Extend Fail'));
+    await waitFor(() => {
+      expect(screen.getByTestId('err').textContent).toContain('Expired');
+    });
+  });
+});

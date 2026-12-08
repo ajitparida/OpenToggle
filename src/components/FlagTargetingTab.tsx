@@ -1448,17 +1448,18 @@ export function FlagTargetingTab({
 
             {/* Custom Targeting Rule Flow Cards */}
             {draft.rules.map((rule, rIdx) => {
+              const ruleKey = rule._id || `rule-${rIdx}`;
               const isRollout = Boolean(rule.rollout);
-              const isCollapsed = Boolean(collapsedRules[rule._id]);
+              const isCollapsed = Boolean(collapsedRules[ruleKey]);
               return (
-                <div key={rule._id}>
+                <div key={ruleKey}>
                   <section className="rounded-xl bg-white dark:bg-[#161C28] border border-slate-200 dark:border-slate-700/80 overflow-hidden shadow-2xs">
                     <div className="px-4 py-3 flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800">
                       <div className="flex items-center gap-2 flex-1 min-w-0">
                         <button
                           type="button"
                           onClick={() =>
-                            setCollapsedRules((prev) => ({ ...prev, [rule._id]: !prev[rule._id] }))
+                            setCollapsedRules((prev) => ({ ...prev, [ruleKey]: !prev[ruleKey] }))
                           }
                           className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                         >
