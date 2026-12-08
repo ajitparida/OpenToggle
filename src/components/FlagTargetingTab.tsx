@@ -28,6 +28,7 @@ import type {
   Segment,
   TargetingRule,
 } from '../types/featureFlags';
+import { copyTextToClipboard } from '../utils/clipboard';
 import {
   diffFlagEnvironmentConfig,
   formatVariationValue,
@@ -260,33 +261,149 @@ export function FlagTargetingTab({
   const handleJsonEdit = (value: string) => {
     setJsonText(value);
     try {
-      const parsed = JSON.parse(value) as Partial<FlagEnvironmentConfig>;
-      if (typeof parsed !== 'object' || parsed === null) {
-        setJsonError('Targeting JSON must be an object.');
+      const parsed: unknown = JSON.parse(value);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        setJsonError('Targeting JSON must be a JSON object.');
         return;
       }
+      const obj = parsed as Record<string, unknown>;
+      const varCount = flag.variations.length;
+      const isValidVarIdx = (n: unknown): n is number =>
+        typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < varCount;
+
+      const isValidRollout = (raw: unknown): raw is Rollout => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+        const r = raw as Record<string, unknown>;
+        if (!Array.isArray(r.variations) || r.variations.length === 0) return false;
+        return r.variations.every((wv) => {
+          if (!wv || typeof wv !== 'object' || Array.isArray(wv)) return false;
+          const entry = wv as Record<string, unknown>;
+          return (
+            isValidVarIdx(entry.variation) &&
+            typeof entry.weight === 'number' &&
+            Number.isFinite(entry.weight) &&
+            entry.weight >= 0 &&
+            entry.weight <= 100000
+          );
+        });
+      };
+
+      let nextFallthrough = draft.fallthrough;
+      if ('fallthrough' in obj) {
+        if (!obj.fallthrough || typeof obj.fallthrough !== 'object' || Array.isArray(obj.fallthrough)) {
+          setJsonError('"fallthrough" must be an object with a variation index or rollout.');
+          return;
+        }
+        const ft = obj.fallthrough as Record<string, unknown>;
+        const hasVar = 'variation' in ft && ft.variation !== undefined;
+        const hasRollout = 'rollout' in ft && ft.rollout !== undefined;
+        if (!hasVar && !hasRollout) {
+          setJsonError('"fallthrough" must specify either "variation" or "rollout".');
+          return;
+        }
+        if (hasVar && !isValidVarIdx(ft.variation)) {
+          setJsonError(`"fallthrough.variation" must be an integer between 0 and ${varCount - 1}.`);
+          return;
+        }
+        if (hasRollout && !isValidRollout(ft.rollout)) {
+          setJsonError('"fallthrough.rollout" must include valid weighted variations.');
+          return;
+        }
+        nextFallthrough = obj.fallthrough as FlagEnvironmentConfig['fallthrough'];
+      }
+
+      if ('prerequisites' in obj) {
+        if (!Array.isArray(obj.prerequisites)) {
+          setJsonError('"prerequisites" must be an array.');
+          return;
+        }
+        const prereqsOk = obj.prerequisites.every((p) => {
+          if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+          const item = p as Record<string, unknown>;
+          return typeof item.key === 'string' && item.key.trim().length > 0 && typeof item.variation === 'number' && Number.isInteger(item.variation) && item.variation >= 0;
+        });
+        if (!prereqsOk) {
+          setJsonError('Each prerequisite must have a non-empty string "key" and non-negative integer "variation".');
+          return;
+        }
+      }
+
+      if ('targets' in obj) {
+        if (!Array.isArray(obj.targets)) {
+          setJsonError('"targets" must be an array.');
+          return;
+        }
+        const targetsOk = obj.targets.every((t) => {
+          if (!t || typeof t !== 'object' || Array.isArray(t)) return false;
+          const item = t as Record<string, unknown>;
+          return (
+            isValidVarIdx(item.variation) &&
+            Array.isArray(item.values) &&
+            item.values.every((v) => typeof v === 'string')
+          );
+        });
+        if (!targetsOk) {
+          setJsonError('Each target must have a valid "variation" index and string array "values".');
+          return;
+        }
+      }
+
+      if ('rules' in obj) {
+        if (!Array.isArray(obj.rules)) {
+          setJsonError('"rules" must be an array.');
+          return;
+        }
+        const rulesOk = obj.rules.every((r) => {
+          if (!r || typeof r !== 'object' || Array.isArray(r)) return false;
+          const item = r as Record<string, unknown>;
+          if (!Array.isArray(item.clauses)) return false;
+          const clausesOk = item.clauses.every((c) => {
+            if (!c || typeof c !== 'object' || Array.isArray(c)) return false;
+            const cl = c as Record<string, unknown>;
+            return (
+              typeof cl.attribute === 'string' &&
+              typeof cl.op === 'string' &&
+              Array.isArray(cl.values)
+            );
+          });
+          if (!clausesOk) return false;
+          const hasVar = item.variation !== undefined;
+          const hasRollout = item.rollout !== undefined;
+          if (hasVar && !isValidVarIdx(item.variation)) return false;
+          if (hasRollout && !isValidRollout(item.rollout)) return false;
+          return hasVar || hasRollout;
+        });
+        if (!rulesOk) {
+          setJsonError('Each rule must have valid "clauses" and a valid "variation" or "rollout".');
+          return;
+        }
+      }
+
       setJsonError(null);
       setDraft((prev) => ({
         ...prev,
-        on: typeof parsed.on === 'boolean' ? parsed.on : prev.on,
-        offVariation:
-          typeof parsed.offVariation === 'number' &&
-          parsed.offVariation >= 0 &&
-          parsed.offVariation < flag.variations.length
-            ? parsed.offVariation
-            : prev.offVariation,
-        fallthrough: parsed.fallthrough ?? prev.fallthrough,
-        prerequisites: Array.isArray(parsed.prerequisites) ? parsed.prerequisites : prev.prerequisites,
-        targets: Array.isArray(parsed.targets) ? parsed.targets : prev.targets,
-        rules: Array.isArray(parsed.rules) ? parsed.rules : prev.rules,
+        on: typeof obj.on === 'boolean' ? obj.on : prev.on,
+        offVariation: isValidVarIdx(obj.offVariation) ? obj.offVariation : prev.offVariation,
+        fallthrough: nextFallthrough,
+        prerequisites: Array.isArray(obj.prerequisites)
+          ? (obj.prerequisites as FlagEnvironmentConfig['prerequisites'])
+          : prev.prerequisites,
+        targets: Array.isArray(obj.targets)
+          ? (obj.targets as FlagEnvironmentConfig['targets'])
+          : prev.targets,
+        rules: Array.isArray(obj.rules) ? (obj.rules as TargetingRule[]) : prev.rules,
       }));
     } catch (err) {
       setJsonError(err instanceof Error ? err.message : 'Invalid JSON syntax');
     }
   };
 
-  const copyTargetingJson = () => {
-    void navigator.clipboard.writeText(serializeTargetingJson(draft));
+  const copyTargetingJson = async () => {
+    const ok = await copyTextToClipboard(serializeTargetingJson(draft));
+    if (!ok) {
+      pushToast({ type: 'error', title: 'Unable to copy to clipboard' });
+      return;
+    }
     setCopiedJson(true);
     pushToast({ type: 'info', title: 'Targeting JSON copied' });
     window.setTimeout(() => setCopiedJson(false), 1500);
@@ -470,8 +587,11 @@ export function FlagTargetingTab({
     let ctx: ContextInstance | null = null;
     if (selectedContextKey === '__custom__') {
       try {
-        const parsed = JSON.parse(customEvalJson) as Record<string, unknown>;
-        const { key, kind, name, ...rest } = parsed;
+        const parsed: unknown = JSON.parse(customEvalJson);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return { error: 'Custom context JSON must be an object.' };
+        }
+        const { key, kind, name, ...rest } = parsed as Record<string, unknown>;
         ctx = {
           id: 'custom_preview',
           key: String(key || 'custom-key'),

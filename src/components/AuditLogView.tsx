@@ -26,6 +26,7 @@ import {
   normalizeHexColor,
 } from '../utils/formatters';
 import { extractEntrySnapshots } from '../utils/auditDiff';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { AuditDiffPanel } from './AuditDiffPanel';
 
 export type AuditKindFilter = 'all' | 'flag' | 'segment' | 'project' | 'environment';
@@ -610,15 +611,25 @@ export function AuditLogView({
       const flagPart = selectedFlagKey !== 'all' ? `flag/${selectedFlagKey}` : 'flag/*';
       spec = `${projPart}:${envPart}:${flagPart}`;
     }
-    void navigator.clipboard.writeText(spec);
-    pushToast({ type: 'info', title: 'Resource filter copied', description: spec });
+    void copyTextToClipboard(spec).then((ok) => {
+      if (!ok) {
+        pushToast({ type: 'error', title: 'Unable to copy to clipboard' });
+        return;
+      }
+      pushToast({ type: 'info', title: 'Resource filter copied', description: spec });
+    });
   };
 
   const copyEntryLink = (id: string) => {
-    void navigator.clipboard.writeText(id);
-    setCopiedId(id);
-    pushToast({ type: 'info', title: 'Audit entry ID copied' });
-    window.setTimeout(() => setCopiedId(null), 1500);
+    void copyTextToClipboard(id).then((ok) => {
+      if (!ok) {
+        pushToast({ type: 'error', title: 'Unable to copy to clipboard' });
+        return;
+      }
+      setCopiedId(id);
+      pushToast({ type: 'info', title: 'Audit entry ID copied' });
+      window.setTimeout(() => setCopiedId(null), 1500);
+    });
   };
 
   const getEnvObj = (projKey?: string, envKey?: string) => {

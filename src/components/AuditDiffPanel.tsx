@@ -12,6 +12,7 @@ import {
   type SplitDiffBlock,
   type SplitDiffRow,
 } from '../utils/auditDiff';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 type ViewMode = 'summary' | 'split';
 
@@ -166,9 +167,11 @@ export function AuditDiffPanel({ entry, isLoading }: AuditDiffPanelProps) {
   const rawJson = useMemo(() => JSON.stringify(entry, null, 2), [entry]);
 
   const copyRawJson = () => {
-    void navigator.clipboard.writeText(rawJson);
-    setCopiedJson(true);
-    window.setTimeout(() => setCopiedJson(false), 1500);
+    void copyTextToClipboard(rawJson).then((ok) => {
+      if (!ok) return;
+      setCopiedJson(true);
+      window.setTimeout(() => setCopiedJson(false), 1500);
+    });
   };
 
   const expandHunk = (id: string) => {

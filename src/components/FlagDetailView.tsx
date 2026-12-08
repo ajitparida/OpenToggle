@@ -18,6 +18,7 @@ import {
 import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { FeatureFlag } from '../types/featureFlags';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { formatRelativeTime, getInitials } from '../utils/formatters';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
 import {
@@ -225,17 +226,27 @@ export function FlagDetailView() {
 
   const copyKey = () => {
     if (!flag) return;
-    void navigator.clipboard.writeText(flag.key);
-    setCopiedKey(true);
-    pushToast({ type: 'info', title: 'Flag key copied', description: flag.key });
-    window.setTimeout(() => setCopiedKey(false), 1500);
+    void copyTextToClipboard(flag.key).then((ok) => {
+      if (!ok) {
+        pushToast({ type: 'error', title: 'Unable to copy to clipboard' });
+        return;
+      }
+      setCopiedKey(true);
+      pushToast({ type: 'info', title: 'Flag key copied', description: flag.key });
+      window.setTimeout(() => setCopiedKey(false), 1500);
+    });
   };
 
   const copyDeepLink = () => {
     if (!flag) return;
     const text = `${activeProjectKey}/${activeEnvKey}/${flag.key}`;
-    void navigator.clipboard.writeText(text);
-    pushToast({ type: 'info', title: 'Flag reference copied', description: text });
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) {
+        pushToast({ type: 'error', title: 'Unable to copy to clipboard' });
+        return;
+      }
+      pushToast({ type: 'info', title: 'Flag reference copied', description: text });
+    });
   };
 
   const patchFlagField = async (

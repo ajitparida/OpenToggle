@@ -12,6 +12,7 @@ import {
 import React, { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { Environment, Project } from '../types/featureFlags';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { maskSecret, normalizeHexColor, slugifyKey } from '../utils/formatters';
 
 interface ProjectsEnvsViewProps {
@@ -83,9 +84,14 @@ export function ProjectsEnvsView({
   };
 
   const copyValue = (id: string, val: string) => {
-    void navigator.clipboard.writeText(val);
-    setCopiedId(id);
-    window.setTimeout(() => setCopiedId(null), 1500);
+    void copyTextToClipboard(val).then((ok) => {
+      if (!ok) {
+        pushToast({ type: 'error', title: 'Unable to copy to clipboard' });
+        return;
+      }
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId(null), 1500);
+    });
   };
 
   const handleCreateProject = async (e: React.FormEvent) => {

@@ -140,6 +140,97 @@ type SessionSyncMessage =
       sealedSession?: string;
     };
 
+const ALLOWED_BROADCAST_PROVIDER_IDS = new Set([
+  'rest-v2',
+  'flagsmith',
+  'unleash',
+  'growthbook',
+  'split',
+  'custom',
+]);
+const ALLOWED_BROADCAST_REGIONS = new Set<ApiRegion>(['us', 'eu', 'custom']);
+const ALLOWED_BROADCAST_AUTH_HEADERS = new Set([
+  'Authorization',
+  'X-API-Key',
+  'Api-Key',
+  'X-Auth-Token',
+]);
+const ALLOWED_BROADCAST_AUTH_SCHEMES = new Set(['raw', 'Bearer', 'Token', 'Api-Key']);
+const ALLOWED_BROADCAST_DURATIONS = new Set<SessionDurationDays>([0, 1, 7, 30]);
+
+function isEmbeddedFrame(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+function isValidNullableTimestamp(val: unknown): val is number | null {
+  return val === null || (typeof val === 'number' && Number.isFinite(val) && val > 0);
+}
+
+function isValidBroadcastProvider(raw: unknown): raw is ProviderConnectionConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const candidate = raw as Record<string, unknown>;
+  if (
+    typeof candidate.providerId !== 'string' ||
+    !ALLOWED_BROADCAST_PROVIDER_IDS.has(candidate.providerId)
+  ) {
+    return false;
+  }
+  if (typeof candidate.providerName !== 'string' || candidate.providerName.length > 100) {
+    return false;
+  }
+  if (
+    typeof candidate.region !== 'string' ||
+    !ALLOWED_BROADCAST_REGIONS.has(candidate.region as ApiRegion)
+  ) {
+    return false;
+  }
+  if (typeof candidate.apiBaseUrl !== 'string' || candidate.apiBaseUrl.length > 512) {
+    return false;
+  }
+  try {
+    const parsedUrl = new URL(candidate.apiBaseUrl);
+    if (parsedUrl.protocol !== 'https:' || parsedUrl.username || parsedUrl.password) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  if (typeof candidate.apiPathPrefix !== 'string' || candidate.apiPathPrefix.length > 128) {
+    return false;
+  }
+  if (
+    typeof candidate.authHeaderName !== 'string' ||
+    !ALLOWED_BROADCAST_AUTH_HEADERS.has(candidate.authHeaderName)
+  ) {
+    return false;
+  }
+  if (
+    typeof candidate.authScheme !== 'string' ||
+    !ALLOWED_BROADCAST_AUTH_SCHEMES.has(candidate.authScheme)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function sanitizeBroadcastIdentity(raw: unknown): CallerIdentity | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const c = raw as Record<string, unknown>;
+  return {
+    firstName: typeof c.firstName === 'string' ? c.firstName.slice(0, 100) : undefined,
+    lastName: typeof c.lastName === 'string' ? c.lastName.slice(0, 100) : undefined,
+    email: typeof c.email === 'string' ? c.email.slice(0, 200) : undefined,
+    role: typeof c.role === 'string' ? c.role.slice(0, 100) : undefined,
+    tokenName: typeof c.tokenName === 'string' ? c.tokenName.slice(0, 120) : undefined,
+    memberId: typeof c.memberId === 'string' ? c.memberId.slice(0, 120) : undefined,
+  };
+}
+
 function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   const { pushToast, dismissToast } = useToastActions();
 
@@ -285,16 +376,18 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     })
   );
 
-  clientRef.current.updateConfig({
-    mode,
-    region,
-    provider: providerConfig,
-    sealedSession: sealedSessionRef.current,
-    onRateLimit: (info) => setRateLimit(info),
-    onSessionExpired: mode === 'live' ? handleSessionExpired : undefined,
-    onSessionRefreshed: mode === 'live' ? handleSessionRefreshed : undefined,
-    onApiLatency: recordApiLatency,
-  });
+  useEffect(() => {
+    clientRef.current.updateConfig({
+      mode,
+      region,
+      provider: providerConfig,
+      sealedSession: sealedSessionRef.current,
+      onRateLimit: (info) => setRateLimit(info),
+      onSessionExpired: mode === 'live' ? handleSessionExpired : undefined,
+      onSessionRefreshed: mode === 'live' ? handleSessionRefreshed : undefined,
+      onApiLatency: recordApiLatency,
+    });
+  }, [mode, region, providerConfig, handleSessionExpired, handleSessionRefreshed, recordApiLatency]);
 
   // Sync disconnect, expiration, connection, and extensions immediately across all open browser tabs
   useEffect(() => {
@@ -307,32 +400,48 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     }
     broadcastChannelRef.current = channel;
 
-    channel.onmessage = (event: MessageEvent<SessionSyncMessage>) => {
-      const data = event.data;
-      if (!data || data.senderId === tabIdRef.current) return;
+    channel.onmessage = (event: MessageEvent<unknown>) => {
+      const data = event.data as Partial<SessionSyncMessage> | null;
+      if (!data || typeof data !== 'object' || typeof data.senderId !== 'string') return;
+      if (data.senderId === tabIdRef.current) return;
 
       if (data.type === 'DISCONNECTED') {
-        sessionExpiredNotifiedRef.current = data.reason === 'expired';
+        const reason = data.reason === 'expired' ? 'expired' : 'logout';
+        sessionExpiredNotifiedRef.current = reason === 'expired';
         resetToSandboxLocal();
         pushToast({
           type: 'info',
           title:
-            data.reason === 'expired'
+            reason === 'expired'
               ? 'Session expired in another tab'
               : 'Disconnected in another tab',
           description: 'This tab has switched to Sandbox Mode immediately.',
         });
       } else if (data.type === 'SESSION_UPDATED') {
+        if (!isValidBroadcastProvider(data.provider)) return;
+        if (!ALLOWED_BROADCAST_DURATIONS.has(data.rememberDays as SessionDurationDays)) return;
+        if (
+          !isValidNullableTimestamp(data.expiresAt) ||
+          !isValidNullableTimestamp(data.maxExpiresAt) ||
+          !isValidNullableTimestamp(data.idleExpiresAt)
+        ) {
+          return;
+        }
+        const safeSealedSession =
+          isEmbeddedFrame() && typeof data.sealedSession === 'string' && data.sealedSession.length <= 4096
+            ? data.sealedSession
+            : undefined;
+        const nextProvider = data.provider;
+        const safeIdentity = sanitizeBroadcastIdentity(data.callerIdentity);
+
         sessionExpiredNotifiedRef.current = false;
-        sealedSessionRef.current = data.sealedSession;
-        const nextProvider =
-          data.provider || buildDefaultProviderConfig('rest-v2', data.region);
+        sealedSessionRef.current = safeSealedSession;
         queryCache.clear();
         clientRef.current.updateConfig({
           mode: 'live',
           region: nextProvider.region,
           provider: nextProvider,
-          sealedSession: data.sealedSession,
+          sealedSession: safeSealedSession,
           onRateLimit: (rl) => setRateLimit(rl),
           onSessionExpired: handleSessionExpired,
           onSessionRefreshed: handleSessionRefreshed,
@@ -345,9 +454,9 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         setSessionExpiresAt(data.expiresAt);
         setSessionMaxExpiresAt(data.maxExpiresAt);
         setSessionIdleExpiresAt(data.idleExpiresAt);
-        setSessionRememberDays(data.rememberDays);
-        if (data.callerIdentity) {
-          setCallerIdentity(data.callerIdentity);
+        setSessionRememberDays(data.rememberDays as SessionDurationDays);
+        if (safeIdentity) {
+          setCallerIdentity(safeIdentity);
         }
         setSessionVersion((v) => v + 1);
       }
@@ -771,7 +880,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         maxExpiresAt: sessionInfo.maxExpiresAt ?? null,
         idleExpiresAt: sessionInfo.idleExpiresAt ?? null,
         callerIdentity: resolvedIdentity,
-        sealedSession: sessionInfo.sealedSession,
+        sealedSession: isEmbeddedFrame() ? sessionInfo.sealedSession : undefined,
       });
 
       const durationSummary =
@@ -828,7 +937,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         maxExpiresAt: sessionInfo.maxExpiresAt ?? null,
         idleExpiresAt: sessionInfo.idleExpiresAt ?? null,
         callerIdentity: sessionInfo.callerIdentity ?? callerIdentity,
-        sealedSession: sessionInfo.sealedSession,
+        sealedSession: isEmbeddedFrame() ? sessionInfo.sealedSession : undefined,
       });
 
       pushToast({

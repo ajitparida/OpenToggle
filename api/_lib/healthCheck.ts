@@ -202,9 +202,9 @@ export async function handleHealthCheckRequest(
     const httpStatus = upstreamRes.status;
 
     try {
-      await upstreamRes.text();
+      await upstreamRes.body?.cancel();
     } catch {
-      // Ignore body read failures on health probe
+      // Ignore stream close failures on health probe
     }
 
     let status: HealthStatus;

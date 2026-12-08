@@ -170,7 +170,12 @@ export function ContextsView() {
     }
     let parsedAttrs: Record<string, unknown> = {};
     try {
-      parsedAttrs = JSON.parse(ctxAttrs) as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(ctxAttrs);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        setAddErr('Attributes must be a JSON object (for example, {"plan": "enterprise"}).');
+        return;
+      }
+      parsedAttrs = parsed as Record<string, unknown>;
     } catch {
       setAddErr('Attributes must be valid JSON.');
       return;

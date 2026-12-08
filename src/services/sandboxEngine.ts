@@ -921,14 +921,25 @@ export class SandboxEngine {
   }
 
   // ---- Real Flag Evaluation Engine ----
-  evaluateClause(clause: Clause, context: ContextInstance, segments: Segment[]): boolean {
+  evaluateClause(
+    clause: Clause,
+    context: ContextInstance,
+    segments: Segment[],
+    visitedSegments: Set<string> = new Set()
+  ): boolean {
     if (clause.op === 'segmentMatch') {
       const matched = clause.values.some((segKey) => {
-        const seg = segments.find((s) => s.key === String(segKey));
+        const segId = String(segKey);
+        if (visitedSegments.has(segId) || visitedSegments.size >= 16) return false;
+        const seg = segments.find((s) => s.key === segId);
         if (!seg) return false;
         if (seg.excluded.includes(context.key)) return false;
         if (seg.included.includes(context.key)) return true;
-        return seg.rules.some((r) => r.clauses.every((c) => this.evaluateClause(c, context, segments)));
+        const nextVisited = new Set(visitedSegments);
+        nextVisited.add(segId);
+        return seg.rules.some((r) =>
+          r.clauses.every((c) => this.evaluateClause(c, context, segments, nextVisited))
+        );
       });
       return clause.negate ? !matched : matched;
     }
@@ -1005,12 +1016,21 @@ export class SandboxEngine {
     flag: FeatureFlag,
     context: ContextInstance,
     segmentsOverride?: Segment[],
-    allFlagsOverride?: FeatureFlag[]
+    allFlagsOverride?: FeatureFlag[],
+    visitedKeys: Set<string> = new Set()
   ): EvaluationResult {
+    const MAX_PREREQ_DEPTH = 16;
     const cfg = flag.environments[environmentKey];
     const safeVar = (idx: number) => flag.variations[idx] || flag.variations[0];
     if (!cfg) {
       return { variationIndex: 0, variation: safeVar(0), reason: 'No environment config' };
+    }
+    if (visitedKeys.has(flag.key) || visitedKeys.size >= MAX_PREREQ_DEPTH) {
+      return {
+        variationIndex: cfg.offVariation,
+        variation: safeVar(cfg.offVariation),
+        reason: 'Circular prerequisite dependency detected',
+      };
     }
     if (!cfg.on) {
       return {
@@ -1022,6 +1042,8 @@ export class SandboxEngine {
 
     const segments = segmentsOverride ?? this.getSegments(projectKey, environmentKey);
     const allFlags = allFlagsOverride ?? this.getFlags(projectKey);
+    const nextVisited = new Set(visitedKeys);
+    nextVisited.add(flag.key);
 
     // Check prerequisites
     for (const prereq of cfg.prerequisites || []) {
@@ -1033,7 +1055,8 @@ export class SandboxEngine {
           prereqFlag,
           context,
           segments,
-          allFlags
+          allFlags,
+          nextVisited
         );
         if (prereqEval.variationIndex !== prereq.variation) {
           return {
@@ -1150,14 +1173,20 @@ export class SandboxEngine {
       items = items.filter((a) => a.kind === params.kind);
     }
     if (params?.spec) {
-      const escaped = params.spec
-        .toLowerCase()
-        .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
-        .replace(/\*/g, '.*');
-      const regex = new RegExp(escaped);
-      items = items.filter((a) =>
-        (a.target?.resources || []).some((r) => regex.test(r.toLowerCase()))
-      );
+      const normalizedSpec = params.spec.slice(0, 200).toLowerCase().replace(/\*+/g, '*');
+      const parts = normalizedSpec.split('*').filter(Boolean);
+      const matchesSpec = (resource: string): boolean => {
+        if (parts.length === 0) return true;
+        const lower = resource.toLowerCase();
+        let searchFrom = 0;
+        for (const part of parts) {
+          const foundAt = lower.indexOf(part, searchFrom);
+          if (foundAt === -1) return false;
+          searchFrom = foundAt + part.length;
+        }
+        return true;
+      };
+      items = items.filter((a) => (a.target?.resources || []).some(matchesSpec));
     } else if (params?.scope === 'environment' && params.projectKey && params.environmentKey) {
       const projPrefix = `proj/${params.projectKey.toLowerCase()}`;
       const envSegment = `:env/${params.environmentKey.toLowerCase()}`;

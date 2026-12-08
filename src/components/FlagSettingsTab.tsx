@@ -2,6 +2,7 @@ import { Archive, ArchiveRestore, Check, Copy, Save, Trash2 } from 'lucide-react
 import React, { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { FeatureFlag, JsonPatchOp } from '../types/featureFlags';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { slugifyKey } from '../utils/formatters';
 
 interface FlagSettingsTabProps {
@@ -193,9 +194,14 @@ export function FeatureComponent() {
   };
 
   const copySnippet = () => {
-    void navigator.clipboard.writeText(codeSnippets[snippetTab]);
-    setCopiedSnippet(true);
-    window.setTimeout(() => setCopiedSnippet(false), 1500);
+    void copyTextToClipboard(codeSnippets[snippetTab]).then((ok) => {
+      if (!ok) {
+        pushToast({ type: 'error', title: 'Unable to copy to clipboard' });
+        return;
+      }
+      setCopiedSnippet(true);
+      window.setTimeout(() => setCopiedSnippet(false), 1500);
+    });
   };
 
   return (

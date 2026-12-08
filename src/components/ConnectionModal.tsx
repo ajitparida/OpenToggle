@@ -38,6 +38,7 @@ import type {
   ProviderId,
   SessionDurationDays,
 } from '../types/featureFlags';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { formatExactTimestamp, maskSecret, normalizeHexColor } from '../utils/formatters';
 
 type SdkLang = 'react' | 'node' | 'js' | 'rest';
@@ -215,10 +216,15 @@ export function ConnectionModal() {
     null;
 
   const handleCopy = (id: string, value: string, label: string) => {
-    void navigator.clipboard.writeText(value);
-    setCopiedId(id);
-    pushToast({ type: 'info', title: `${label} copied` });
-    window.setTimeout(() => setCopiedId(null), 1500);
+    void copyTextToClipboard(value).then((ok) => {
+      if (!ok) {
+        pushToast({ type: 'error', title: 'Unable to copy to clipboard' });
+        return;
+      }
+      setCopiedId(id);
+      pushToast({ type: 'info', title: `${label} copied` });
+      window.setTimeout(() => setCopiedId(null), 1500);
+    });
   };
 
   const handleConnect = async (e: React.FormEvent) => {

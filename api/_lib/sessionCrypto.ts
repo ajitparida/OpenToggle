@@ -5,6 +5,8 @@ import {
   buildDefaultServerProviderConfig,
   buildProviderAuthHeaders,
   getServerProviderPreset,
+  MAX_VERIFY_RESPONSE_BYTES,
+  readResponseTextWithLimit,
   validateProviderBaseUrlSync,
   validateProviderConfigInput,
   verifyPublicProviderHost,
@@ -49,11 +51,18 @@ export const HARD_MAX_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000; // 30-day hard tot
 export const IDLE_REFRESH_THROTTLE_MS = 15 * 60 * 1000; // Refresh idle deadline at most every 15 minutes
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
 
-// Per-IP sliding-window rate limiter for POST /api/session (prevents token-validation oracle abuse)
+// Per-IP sliding-window rate limiters (bounded maps to prevent memory growth)
 const SESSION_POST_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 const SESSION_POST_MAX_ATTEMPTS = 8;
+const SESSION_PATCH_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+const SESSION_PATCH_MAX_ATTEMPTS = 15;
+const PROXY_WINDOW_MS = 60 * 1000; // 1 minute
+const PROXY_MAX_ATTEMPTS = 180;
 const MAX_RATE_LIMIT_IPS = 2000;
 const sessionPostHits = new Map<string, number[]>();
+const sessionPatchHits = new Map<string, number[]>();
+const proxyHits = new Map<string, number[]>();
+let weakSecretWarned = false;
 
 export interface SealedSessionPayload {
   v: 3;
@@ -126,9 +135,15 @@ function getPrimaryKeyMaterial(version: 'v3' | 'v2' = COOKIE_VERSION): {
   persistent: boolean;
 } {
   const envSecret = process.env.SESSION_SECRET?.trim();
-  if (envSecret && envSecret.length > 0) {
+  if (envSecret && envSecret.length >= 16) {
     const kid = sanitizeKid(process.env.SESSION_SECRET_KID, 'k1');
-    return { kid, key: deriveHkdfKey(envSecret, kid, version), persistent: envSecret.length >= 16 };
+    return { kid, key: deriveHkdfKey(envSecret, kid, version), persistent: true };
+  }
+  if (envSecret && envSecret.length > 0 && !weakSecretWarned) {
+    weakSecretWarned = true;
+    console.warn(
+      'SESSION_SECRET is shorter than 16 characters and was ignored. Falling back to an ephemeral 32-byte key.'
+    );
   }
   if (!ephemeralFallbackKey) {
     ephemeralFallbackKey = crypto.randomBytes(32);
@@ -147,7 +162,7 @@ function getVerificationCandidates(
   }
 
   const prevSecret = process.env.SESSION_SECRET_PREVIOUS?.trim();
-  if (prevSecret && prevSecret.length > 0) {
+  if (prevSecret && prevSecret.length >= 16) {
     const explicitPrevKid = process.env.SESSION_SECRET_PREVIOUS_KID?.trim();
     if (!explicitPrevKid || sanitizeKid(explicitPrevKid, 'k0') === cookieKid) {
       candidates.push({ key: deriveHkdfKey(prevSecret, cookieKid, version), isPrevious: true });
@@ -164,10 +179,13 @@ export function isPersistentSecretConfigured(): boolean {
 
 export function sanitizeErrorMessage(raw: string): string {
   return raw
-    .replace(/(?:api|ser|pat|sk|secret)_[a-zA-Z0-9_-]{6,}/gi, '[REDACTED_TOKEN]')
-    .replace(/api-[a-zA-Z0-9_-]{6,}/gi, '[REDACTED_TOKEN]')
+    .replace(/(?:api|ser|pat|sk|secret|sdk|mob)[_.-][a-zA-Z0-9._-]{6,}/gi, '[REDACTED_TOKEN]')
+    .replace(/\*:\*\.[a-zA-Z0-9._-]{6,}/g, '[REDACTED_TOKEN]')
     .replace(/(?:Bearer|Token|Api-Key)\s+[a-zA-Z0-9._~+/=-]+/gi, '[REDACTED_AUTH]')
-    .replace(/Authorization\s*[:=]\s*[^\s,;]+/gi, 'Authorization: [REDACTED]')
+    .replace(
+      /(?:Authorization|X-API-Key|Api-Key|X-Auth-Token)\s*[:=]\s*[^\s,;]+/gi,
+      '[REDACTED_HEADER]'
+    )
     .slice(0, 240);
 }
 
@@ -414,36 +432,70 @@ export function parseCookieValue(cookieHeader: string | undefined, name: string)
   return null;
 }
 
+export function isTrustedProxyRuntime(): boolean {
+  return (
+    process.env.VERCEL === '1' ||
+    Boolean(process.env.K_SERVICE) ||
+    process.env.TRUST_PROXY === 'true' ||
+    process.env.TRUST_PROXY === '1'
+  );
+}
+
+export function isAiStudioPreviewRuntime(): boolean {
+  const kService = (process.env.K_SERVICE || '').trim();
+  if (/^ais-(dev|pre)-/i.test(kService)) {
+    return true;
+  }
+  const appUrl = (process.env.APP_URL || '').trim();
+  if (appUrl && appUrl.startsWith('https://')) {
+    try {
+      const host = new URL(appUrl).hostname.toLowerCase();
+      if (/^ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i.test(host)) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed APP_URL placeholder
+    }
+  }
+  return false;
+}
+
+export function getRequestExpectedHost(req: IncomingMessage): string {
+  const rawHost = isTrustedProxyRuntime()
+    ? getHeader(req, 'x-forwarded-host') || getHeader(req, 'host') || ''
+    : getHeader(req, 'host') || '';
+  return rawHost.split(',')[0].trim().toLowerCase();
+}
+
 export function isHttpsRequest(req: IncomingMessage): boolean {
-  const forwardedProto = (getHeader(req, 'x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
-  if (forwardedProto === 'https') return true;
+  if (isTrustedProxyRuntime()) {
+    const forwardedProto = (getHeader(req, 'x-forwarded-proto') || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (forwardedProto === 'https') return true;
+  }
 
-  const origin = (getHeader(req, 'origin') || '').trim().toLowerCase();
-  if (origin.startsWith('https://')) return true;
-
-  const referer = (getHeader(req, 'referer') || '').trim().toLowerCase();
-  if (referer.startsWith('https://')) return true;
-
-  if (process.env.VERCEL === '1') return true;
+  if (process.env.VERCEL === '1' || isAiStudioPreviewRuntime()) return true;
 
   const socketEncrypted = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
   if (socketEncrypted) return true;
 
-  const host = (getHeader(req, 'x-forwarded-host') || getHeader(req, 'host') || '').toLowerCase();
-  if (host.startsWith('localhost') || host.startsWith('127.0.0.1') || host.startsWith('0.0.0.0')) {
+  const host = getRequestExpectedHost(req);
+  if (
+    host.startsWith('localhost') ||
+    host.startsWith('127.0.0.1') ||
+    host.startsWith('0.0.0.0') ||
+    host.startsWith('[::1]')
+  ) {
     return false;
   }
 
-  return Boolean(host) || process.env.NODE_ENV === 'production';
+  return process.env.NODE_ENV === 'production';
 }
 
 export function isEmbeddedPreviewRequest(req: IncomingMessage): boolean {
-  const host = (getHeader(req, 'x-forwarded-host') || getHeader(req, 'host') || '')
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
-
-  if (/^ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i.test(host)) {
+  if (isAiStudioPreviewRuntime()) {
     return true;
   }
 
@@ -608,7 +660,8 @@ export function buildClearSessionCookieHeaders(isHttps: boolean, isEmbedded: boo
 /**
  * Verifies cross-site request protections for cookie-authenticated endpoints:
  * 1) Requires custom client header `X-Requested-With: ft-console`
- * 2) When `Origin` is present, enforces exact host match against `X-Forwarded-Host` or `Host`
+ * 2) Rejects `Sec-Fetch-Site: cross-site` outside explicitly enabled embedded preview contexts
+ * 3) Enforces exact host match on `Origin` (or `Referer` fallback when `Origin` is omitted)
  */
 export function verifySameOriginRequest(
   req: IncomingMessage
@@ -621,12 +674,17 @@ export function verifySameOriginRequest(
     };
   }
 
+  const secFetchSite = (getHeader(req, 'sec-fetch-site') || '').trim().toLowerCase();
+  if (secFetchSite === 'cross-site' && !isEmbeddedPreviewRequest(req)) {
+    return {
+      ok: false,
+      message: 'Cross-site request rejected.',
+    };
+  }
+
+  const expectedHost = getRequestExpectedHost(req);
   const originHeader = getHeader(req, 'origin')?.trim();
   if (originHeader) {
-    const expectedHost = (getHeader(req, 'x-forwarded-host') || getHeader(req, 'host') || '')
-      .split(',')[0]
-      .trim()
-      .toLowerCase();
     try {
       const originHost = new URL(originHeader).host.toLowerCase();
       if (!expectedHost || originHost !== expectedHost) {
@@ -640,6 +698,24 @@ export function verifySameOriginRequest(
         ok: false,
         message: 'Invalid request origin.',
       };
+    }
+  } else {
+    const refererHeader = getHeader(req, 'referer')?.trim();
+    if (refererHeader) {
+      try {
+        const refererHost = new URL(refererHeader).host.toLowerCase();
+        if (!expectedHost || refererHost !== expectedHost) {
+          return {
+            ok: false,
+            message: 'Cross-origin referer rejected.',
+          };
+        }
+      } catch {
+        return {
+          ok: false,
+          message: 'Invalid request referer.',
+        };
+      }
     }
   }
 
@@ -693,6 +769,7 @@ export function isUnsafeProxyPath(pathValue: string): boolean {
     pathValue.includes('//') ||
     pathValue.includes('@') ||
     pathValue.includes('\\') ||
+    /%(?:25)*(?:2e|2f|5c|00)/i.test(pathValue) ||
     /[\x00-\x1f\x7f]/.test(pathValue)
   );
 }
@@ -738,60 +815,94 @@ export function clampProviderQueryParams(
 }
 
 export function getClientIp(req: IncomingMessage): string {
-  const vercelXff = getHeader(req, 'x-vercel-forwarded-for');
-  if (vercelXff) {
-    const first = vercelXff.split(',')[0].trim();
-    if (first) return first.slice(0, 64);
+  if (process.env.VERCEL === '1') {
+    const vercelXff = getHeader(req, 'x-vercel-forwarded-for');
+    if (vercelXff) {
+      const first = vercelXff.split(',')[0].trim();
+      if (first) return first.slice(0, 64);
+    }
   }
-  const realIp = getHeader(req, 'x-real-ip')?.trim();
-  if (realIp) return realIp.slice(0, 64);
 
-  const xff = getHeader(req, 'x-forwarded-for');
-  if (xff) {
-    const entries = xff
-      .split(',')
-      .map((part) => part.trim())
-      .filter(Boolean);
-    const rightmost = entries[entries.length - 1];
-    if (rightmost) return rightmost.slice(0, 64);
+  if (isTrustedProxyRuntime()) {
+    const realIp = getHeader(req, 'x-real-ip')?.trim();
+    if (realIp) return realIp.slice(0, 64);
+
+    const xff = getHeader(req, 'x-forwarded-for');
+    if (xff) {
+      const entries = xff
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean);
+      const rightmost = entries[entries.length - 1];
+      if (rightmost) return rightmost.slice(0, 64);
+    }
   }
+
   return (req.socket?.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function checkSlidingWindowRateLimit(
+  store: Map<string, number[]>,
+  req: IncomingMessage,
+  windowMs: number,
+  maxAttempts: number
+): { allowed: true } | { allowed: false; retryAfterSec: number } {
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  const ip = getClientIp(req);
+
+  const existing = (store.get(ip) || []).filter((ts) => ts > cutoff);
+  if (existing.length >= maxAttempts) {
+    const oldestInWindow = existing[0];
+    const retryAfterSec = Math.max(1, Math.ceil((oldestInWindow + windowMs - now) / 1000));
+    store.set(ip, existing);
+    return { allowed: false, retryAfterSec };
+  }
+
+  existing.push(now);
+  store.set(ip, existing);
+
+  if (store.size > MAX_RATE_LIMIT_IPS) {
+    for (const [key, timestamps] of store) {
+      const fresh = timestamps.filter((ts) => ts > cutoff);
+      if (fresh.length === 0) {
+        store.delete(key);
+      } else {
+        store.set(key, fresh);
+      }
+      if (store.size <= MAX_RATE_LIMIT_IPS * 0.8) break;
+    }
+  }
+
+  return { allowed: true };
 }
 
 export function checkSessionPostRateLimit(
   req: IncomingMessage
 ): { allowed: true } | { allowed: false; retryAfterSec: number } {
-  const now = Date.now();
-  const cutoff = now - SESSION_POST_WINDOW_MS;
-  const ip = getClientIp(req);
+  return checkSlidingWindowRateLimit(
+    sessionPostHits,
+    req,
+    SESSION_POST_WINDOW_MS,
+    SESSION_POST_MAX_ATTEMPTS
+  );
+}
 
-  const existing = (sessionPostHits.get(ip) || []).filter((ts) => ts > cutoff);
-  if (existing.length >= SESSION_POST_MAX_ATTEMPTS) {
-    const oldestInWindow = existing[0];
-    const retryAfterSec = Math.max(
-      1,
-      Math.ceil((oldestInWindow + SESSION_POST_WINDOW_MS - now) / 1000)
-    );
-    sessionPostHits.set(ip, existing);
-    return { allowed: false, retryAfterSec };
-  }
+export function checkSessionPatchRateLimit(
+  req: IncomingMessage
+): { allowed: true } | { allowed: false; retryAfterSec: number } {
+  return checkSlidingWindowRateLimit(
+    sessionPatchHits,
+    req,
+    SESSION_PATCH_WINDOW_MS,
+    SESSION_PATCH_MAX_ATTEMPTS
+  );
+}
 
-  existing.push(now);
-  sessionPostHits.set(ip, existing);
-
-  if (sessionPostHits.size > MAX_RATE_LIMIT_IPS) {
-    for (const [key, timestamps] of sessionPostHits) {
-      const fresh = timestamps.filter((ts) => ts > cutoff);
-      if (fresh.length === 0) {
-        sessionPostHits.delete(key);
-      } else {
-        sessionPostHits.set(key, fresh);
-      }
-      if (sessionPostHits.size <= MAX_RATE_LIMIT_IPS * 0.8) break;
-    }
-  }
-
-  return { allowed: true };
+export function checkProxyRateLimit(
+  req: IncomingMessage
+): { allowed: true } | { allowed: false; retryAfterSec: number } {
+  return checkSlidingWindowRateLimit(proxyHits, req, PROXY_WINDOW_MS, PROXY_MAX_ATTEMPTS);
 }
 
 export async function readRawRequestBody(
@@ -872,7 +983,8 @@ export async function verifyProviderCredentials(
   if (primaryRes.ok) {
     if (provider.providerId === 'rest-v2') {
       try {
-        const identity = (await primaryRes.json()) as VerifiedCallerIdentity;
+        const primaryText = await readResponseTextWithLimit(primaryRes, MAX_VERIFY_RESPONSE_BYTES);
+        const identity = JSON.parse(primaryText) as VerifiedCallerIdentity;
         if (identity.memberId) {
           try {
             const memberRes = await fetch(
@@ -885,7 +997,11 @@ export async function verifyProviderCredentials(
               }
             );
             if (memberRes.ok) {
-              const member = (await memberRes.json()) as Partial<VerifiedCallerIdentity>;
+              const memberText = await readResponseTextWithLimit(
+                memberRes,
+                MAX_VERIFY_RESPONSE_BYTES
+              );
+              const member = JSON.parse(memberText) as Partial<VerifiedCallerIdentity>;
               return {
                 ...identity,
                 email: member.email ?? identity.email,
@@ -894,6 +1010,7 @@ export async function verifyProviderCredentials(
                 role: member.role ?? identity.role,
               };
             }
+            await memberRes.body?.cancel().catch(() => {});
           } catch {
             return identity;
           }
@@ -903,8 +1020,11 @@ export async function verifyProviderCredentials(
         return { tokenName: `${providerLabel} API Key`, role: 'api' };
       }
     }
+    await primaryRes.body?.cancel().catch(() => {});
     return { tokenName: `${providerLabel} API Key`, role: 'api' };
   }
+
+  await primaryRes.body?.cancel().catch(() => {});
 
   if (primaryRes.status === 429) {
     throw new UpstreamVerifyError(
@@ -924,6 +1044,7 @@ export async function verifyProviderCredentials(
       redirect: 'manual',
       signal: AbortSignal.timeout(15_000),
     });
+    await fallbackRes.body?.cancel().catch(() => {});
     if (fallbackRes.ok) {
       return { tokenName: `Scoped ${providerLabel} API Key`, role: 'custom' };
     }
@@ -992,6 +1113,12 @@ export async function handleSessionRequest(
   const persistentSecretConfigured = isPersistentSecretConfigured();
 
   if (method === 'GET') {
+    const csrfCheck = verifySameOriginRequest(req);
+    if (!csrfCheck.ok) {
+      sendJson(res, 403, { code: 'csrf_rejected', message: csrfCheck.message });
+      return;
+    }
+
     const readResult = readSessionFromRequest(req);
     const { session, hadCookie, ephemeralMismatch } = readResult;
     if (!session) {
@@ -1174,6 +1301,16 @@ export async function handleSessionRequest(
     const csrfCheck = verifySameOriginRequest(req);
     if (!csrfCheck.ok) {
       sendJson(res, 403, { code: 'csrf_rejected', message: csrfCheck.message });
+      return;
+    }
+
+    const patchRateCheck = checkSessionPatchRateLimit(req);
+    if (!patchRateCheck.allowed) {
+      res.setHeader('Retry-After', String(patchRateCheck.retryAfterSec));
+      sendJson(res, 429, {
+        code: 'rate_limited',
+        message: `Too many session extension requests. Please wait ${patchRateCheck.retryAfterSec}s before trying again.`,
+      });
       return;
     }
 

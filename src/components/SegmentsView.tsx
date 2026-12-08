@@ -13,6 +13,7 @@ import {
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { Clause, ClauseOperator, Segment, SegmentRule } from '../types/featureFlags';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { formatRelativeTime, slugifyKey } from '../utils/formatters';
 
 interface SegmentsViewProps {
@@ -256,9 +257,14 @@ export function SegmentsView({ createOpen, onCloseCreate, onOpenCreate }: Segmen
   };
 
   const copyKey = (key: string) => {
-    void navigator.clipboard.writeText(key);
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey(null), 1500);
+    void copyTextToClipboard(key).then((ok) => {
+      if (!ok) {
+        pushToast({ type: 'error', title: 'Unable to copy to clipboard' });
+        return;
+      }
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey(null), 1500);
+    });
   };
 
   return (

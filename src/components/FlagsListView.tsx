@@ -27,6 +27,7 @@ import React, {
 } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { Environment, FeatureFlag } from '../types/featureFlags';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { resolveFlagLifecycle } from '../utils/flagLifecycle';
 import { normalizeHexColor, slugifyKey } from '../utils/formatters';
 import { buildFlagsCacheKey, queryCache } from '../utils/queryCache';
@@ -695,13 +696,18 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
 
   const handleCopyKey = useCallback(
     (key: string, withToast = false) => {
-      void navigator.clipboard.writeText(key);
-      setCopiedKey(key);
       setOpenMenuFlagKey(null);
-      if (withToast) {
-        pushToast({ type: 'info', title: 'Flag key copied', description: key });
-      }
-      window.setTimeout(() => setCopiedKey(null), 1500);
+      void copyTextToClipboard(key).then((ok) => {
+        if (!ok) {
+          pushToast({ type: 'error', title: 'Unable to copy to clipboard' });
+          return;
+        }
+        setCopiedKey(key);
+        if (withToast) {
+          pushToast({ type: 'info', title: 'Flag key copied', description: key });
+        }
+        window.setTimeout(() => setCopiedKey(null), 1500);
+      });
     },
     [pushToast]
   );

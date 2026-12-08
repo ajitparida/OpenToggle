@@ -4,6 +4,9 @@ import {
   buildProviderAuthHeaders,
   formatUpstreamNonJsonError,
   isHtmlResponseBody,
+  MAX_PROXY_RESPONSE_BYTES,
+  readResponseTextWithLimit,
+  UPSTREAM_RESPONSE_TOO_LARGE_ERROR,
   validateProviderBaseUrlSync,
   verifyPublicProviderHost,
 } from './_lib/providers.js';
@@ -11,6 +14,7 @@ import {
   buildClearSessionCookieHeaders,
   buildRefreshedPayload,
   buildSetSessionCookieHeader,
+  checkProxyRateLimit,
   clampProviderQueryParams,
   computeEffectiveExpiry,
   getHeader,
@@ -51,13 +55,19 @@ function sendJson(res: ServerResponse, status: number, payload: unknown) {
 export default async function handler(req: VercelIncomingMessage, res: ServerResponse) {
   const parsedUrl = new URL(req.url || '/', 'http://localhost');
 
-  // Share the same serverless function for /api/session and /api/health on Vercel
-  if (parsedUrl.searchParams.get('__route') === 'session' || parsedUrl.pathname === '/api/session') {
+  // Share the same serverless function for /api/session and /api/health on Vercel.
+  // Never allow a client-supplied __route query parameter to hijack /api/provider/* rewrites
+  // that already carry __proxy_path or __ld_path.
+  const hasProxyPathParam =
+    parsedUrl.searchParams.has('__proxy_path') || parsedUrl.searchParams.has('__ld_path');
+  const routeParam = parsedUrl.searchParams.get('__route');
+
+  if (parsedUrl.pathname === '/api/session' || (!hasProxyPathParam && routeParam === 'session')) {
     await handleSessionRequest(req, res);
     return;
   }
 
-  if (parsedUrl.searchParams.get('__route') === 'health' || parsedUrl.pathname === '/api/health') {
+  if (parsedUrl.pathname === '/api/health' || (!hasProxyPathParam && routeParam === 'health')) {
     await handleHealthCheckRequest(req, res);
     return;
   }
@@ -84,6 +94,16 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
     const csrfCheck = verifySameOriginRequest(req);
     if (!csrfCheck.ok) {
       sendJson(res, 403, { code: 'csrf_rejected', message: csrfCheck.message });
+      return;
+    }
+
+    const rateLimit = checkProxyRateLimit(req);
+    if (!rateLimit.allowed) {
+      res.setHeader('Retry-After', String(rateLimit.retryAfterSec));
+      sendJson(res, 429, {
+        code: 'rate_limited',
+        message: 'Too many proxy requests. Please slow down and try again shortly.',
+      });
       return;
     }
 
@@ -127,6 +147,7 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
 
     let rawProxyPath =
       parsedUrl.searchParams.get('__proxy_path') ?? parsedUrl.searchParams.get('__ld_path');
+    parsedUrl.searchParams.delete('__route');
     if (rawProxyPath !== null) {
       parsedUrl.searchParams.delete('__proxy_path');
       parsedUrl.searchParams.delete('__ld_path');
@@ -227,6 +248,7 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
     const upstreamRes = await fetch(targetUrl.toString(), fetchInit);
 
     if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+      await upstreamRes.body?.cancel().catch(() => undefined);
       sendJson(res, 502, {
         code: 'unexpected_redirect',
         message: `Upstream ${provider.providerName} API returned an unexpected redirect.`,
@@ -271,7 +293,7 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
       return;
     }
 
-    const rawBody = await upstreamRes.text();
+    const rawBody = await readResponseTextWithLimit(upstreamRes, MAX_PROXY_RESPONSE_BYTES);
     const upstreamCt = (upstreamRes.headers.get('content-type') || '').toLowerCase();
     if (!upstreamRes.ok && isHtmlResponseBody(upstreamCt, rawBody)) {
       sendJson(
@@ -295,6 +317,13 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
       sendJson(res, 413, {
         code: 'payload_too_large',
         message: 'Request body exceeds 2MB limit.',
+      });
+      return;
+    }
+    if (err instanceof Error && err.message === UPSTREAM_RESPONSE_TOO_LARGE_ERROR) {
+      sendJson(res, 502, {
+        code: 'upstream_response_too_large',
+        message: 'Upstream provider response exceeded the 10MB safety limit.',
       });
       return;
     }

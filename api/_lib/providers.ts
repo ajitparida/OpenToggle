@@ -204,39 +204,136 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
     return true;
   }
-  const [a, b] = parts;
-  if (a === 0) return true; // 0.0.0.0/8
-  if (a === 10) return true; // 10.0.0.0/8
+  const [a, b, c] = parts;
+  if (a === 0) return true; // 0.0.0.0/8 this network
+  if (a === 10) return true; // 10.0.0.0/8 RFC 1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
   if (a === 127) return true; // 127.0.0.0/8 loopback
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-  if (a === 192 && b === 0) return true; // 192.0.0.0/16 reserved
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC 1918
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0.0/24 & 192.0.2.0/24 TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 6to4 relay anycast
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC 1918
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
-  if (a >= 224) return true; // Multicast & reserved
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
+  if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved / broadcast
   return false;
+}
+
+function parseIpv6ToBigInt(rawIp: string): bigint | null {
+  const ip = rawIp.trim().toLowerCase();
+  if (!ip || ip.includes('%')) {
+    // Zone-scoped IPv6 addresses (e.g., fe80::1%eth0) are never public routable hosts
+    return null;
+  }
+
+  let normalized = ip;
+  const lastColon = normalized.lastIndexOf(':');
+  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes('.')) {
+    const ipv4Part = normalized.slice(lastColon + 1);
+    if (!net.isIPv4(ipv4Part)) return null;
+    const octets = ipv4Part.split('.').map((n) => Number(n));
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return null;
+    }
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const doubleColonParts = normalized.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parseGroups = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out: number[] = [];
+    for (const token of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+      out.push(parseInt(token, 16));
+    }
+    return out;
+  };
+
+  let groups: number[];
+  if (doubleColonParts.length === 2) {
+    const left = parseGroups(doubleColonParts[0]);
+    const right = parseGroups(doubleColonParts[1]);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...new Array<number>(missing).fill(0), ...right];
+  } else {
+    const all = parseGroups(doubleColonParts[0]);
+    if (!all || all.length !== 8) return null;
+    groups = all;
+  }
+
+  let value = 0n;
+  for (const g of groups) {
+    value = (value << 16n) | BigInt(g);
+  }
+  return value;
+}
+
+function ipv4FromLow32Bits(v6: bigint): string {
+  const low32 = Number(v6 & 0xffffffffn);
+  return [
+    (low32 >>> 24) & 0xff,
+    (low32 >>> 16) & 0xff,
+    (low32 >>> 8) & 0xff,
+    low32 & 0xff,
+  ].join('.');
 }
 
 function isPrivateOrReservedIpv6(ip: string): boolean {
-  const lower = ip.toLowerCase();
-  if (lower === '::' || lower === '::1') return true;
-  if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // fc00::/7 unique local
-  if (lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) {
-    return true; // fe80::/10 link-local
+  const val = parseIpv6ToBigInt(ip);
+  if (val === null) return true; // Fail closed on unparseable or zone-scoped IPv6
+
+  // ::/128 unspecified & ::1/128 loopback
+  if (val === 0n || val === 1n) return true;
+
+  // ::ffff:0:0/96 IPv4-mapped IPv6 (covers both ::ffff:169.254.169.254 and ::ffff:a9fe:a9fe)
+  if (val >> 32n === 0xffffn) {
+    return isPrivateOrReservedIpv4(ipv4FromLow32Bits(val));
   }
-  if (lower.startsWith('ff')) return true; // multicast
-  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1)
-  if (lower.startsWith('::ffff:')) {
-    const mapped = lower.slice(7);
-    if (net.isIPv4(mapped)) {
-      return isPrivateOrReservedIpv4(mapped);
-    }
-  }
+
+  // ::/96 deprecated IPv4-compatible IPv6
+  if (val >> 32n === 0n) return true;
+
+  // ::ffff:0:0:0/96 IPv4-translated (SIIT)
+  if (val >> 32n === 0xffff0000n) return true;
+
+  // 64:ff9b::/96 well-known NAT64 & 64:ff9b:1::/48 local-use NAT64
+  if (val >> 32n === 0x0064ff9b0000000000000000n) return true;
+  if (val >> 80n === 0x0064ff9b0001n) return true;
+
+  // 100::/64 discard-only prefix
+  if (val >> 64n === 0x0100000000000000n) return true;
+
+  // 2001::/32 Teredo, 2001:2::/48 benchmarking, 2001:db8::/32 documentation
+  const top32 = val >> 96n;
+  if (top32 === 0x20010000n || top32 === 0x20010db8n) return true;
+  if (val >> 80n === 0x200100020000n) return true;
+
+  // 2002::/16 6to4 (can embed arbitrary private IPv4 targets)
+  if (val >> 112n === 0x2002n) return true;
+
+  // fc00::/7 unique local addresses (fc00:: - fdff::)
+  if (val >> 121n === 0x7en) return true;
+
+  // fe80::/10 link-local & fec0::/10 deprecated site-local
+  const top10 = val >> 118n;
+  if (top10 === 0x3fan || top10 === 0x3fbn) return true;
+
+  // ff00::/8 multicast
+  if (val >> 120n === 0xffn) return true;
+
   return false;
 }
 
-function isPrivateOrReservedIp(ip: string): boolean {
+export function isPrivateOrReservedIp(ip: string): boolean {
   const family = net.isIP(ip);
   if (family === 4) return isPrivateOrReservedIpv4(ip);
   if (family === 6) return isPrivateOrReservedIpv6(ip);
@@ -559,4 +656,56 @@ export function formatUpstreamNonJsonError(
     code: 'upstream_error',
     message: `${providerName} returned an unexpected error (HTTP ${status}).`,
   };
+}
+
+export const MAX_PROXY_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MB ceiling for proxied API responses
+export const MAX_VERIFY_RESPONSE_BYTES = 64 * 1024; // 64 KB ceiling for identity verification probes
+export const UPSTREAM_RESPONSE_TOO_LARGE_ERROR = 'UPSTREAM_RESPONSE_TOO_LARGE';
+
+/**
+ * Streams an upstream Fetch Response body as UTF-8 text while enforcing a hard byte cap.
+ * Prevents OOM/DoS when a custom or misconfigured provider endpoint returns an oversized payload.
+ */
+export async function readResponseTextWithLimit(
+  response: globalThis.Response,
+  maxBytes: number = MAX_PROXY_RESPONSE_BYTES
+): Promise<string> {
+  const declaredLenHeader = response.headers.get('content-length');
+  if (declaredLenHeader) {
+    const declaredLen = Number(declaredLenHeader);
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(UPSTREAM_RESPONSE_TOO_LARGE_ERROR);
+    }
+  }
+
+  if (!response.body) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(UPSTREAM_RESPONSE_TOO_LARGE_ERROR);
+    }
+    return text;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(UPSTREAM_RESPONSE_TOO_LARGE_ERROR);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return Buffer.concat(chunks).toString('utf8');
 }

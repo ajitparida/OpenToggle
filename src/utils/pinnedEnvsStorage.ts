@@ -6,7 +6,19 @@ const LEGACY_COOKIE_NAME = 'ld_pinned_envs';
 const COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 365; // 1 year
 const MAX_COOKIE_ENCODED_LENGTH = 3200;
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export type PinnedEnvsMap = Record<string, string[]>;
+
+function isSafeMapKey(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && !FORBIDDEN_KEYS.has(trimmed);
+}
+
+function createEmptyMap(): PinnedEnvsMap {
+  return Object.create(null) as PinnedEnvsMap;
+}
 
 function sanitizeEnvList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
@@ -20,13 +32,13 @@ function sanitizeEnvList(raw: unknown): string[] {
 }
 
 function sanitizeMap(raw: unknown): PinnedEnvsMap {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const result: PinnedEnvsMap = {};
+  const result = createEmptyMap();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
   for (const [projId, val] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof projId !== 'string' || !projId.trim()) continue;
+    if (!isSafeMapKey(projId)) continue;
     const cleaned = sanitizeEnvList(val);
     if (cleaned.length > 0) {
-      result[projId] = cleaned;
+      result[projId.trim()] = cleaned;
     }
   }
   return result;
@@ -37,38 +49,37 @@ export function getProjectPinnedStorageKey(projectId: string): string {
 }
 
 function readCookieByName(name: string): PinnedEnvsMap {
-  if (typeof document === 'undefined') return {};
+  if (typeof document === 'undefined') return createEmptyMap();
   try {
     const cookies = document.cookie ? document.cookie.split('; ') : [];
     const prefix = `${name}=`;
     const match = cookies.find((c) => c.startsWith(prefix));
-    if (!match) return {};
+    if (!match) return createEmptyMap();
     const encoded = match.slice(prefix.length);
     const parsed = JSON.parse(decodeURIComponent(encoded));
     return sanitizeMap(parsed);
   } catch {
-    return {};
+    return createEmptyMap();
   }
 }
 
 function readCookieMap(): PinnedEnvsMap {
-  return {
-    ...readCookieByName(LEGACY_COOKIE_NAME),
-    ...readCookieByName(COOKIE_NAME),
-  };
+  const combined = createEmptyMap();
+  Object.assign(combined, readCookieByName(LEGACY_COOKIE_NAME), readCookieByName(COOKIE_NAME));
+  return combined;
 }
 
 function writeCookieMap(map: PinnedEnvsMap, priorityProjectId?: string): void {
   if (typeof document === 'undefined') return;
   try {
-    const entries = Object.entries(map);
-    if (priorityProjectId && map[priorityProjectId]) {
+    const entries = Object.entries(map).filter(([projId]) => isSafeMapKey(projId));
+    if (priorityProjectId && isSafeMapKey(priorityProjectId) && map[priorityProjectId]) {
       entries.sort(([a], [b]) => (a === priorityProjectId ? -1 : b === priorityProjectId ? 1 : 0));
     }
 
-    const compact: PinnedEnvsMap = {};
+    const compact = createEmptyMap();
     for (const [projId, envs] of entries) {
-      const candidate = { ...compact, [projId]: envs };
+      const candidate = Object.assign(createEmptyMap(), compact, { [projId]: envs });
       const encoded = encodeURIComponent(JSON.stringify(candidate));
       if (encoded.length <= MAX_COOKIE_ENCODED_LENGTH || Object.keys(compact).length === 0) {
         compact[projId] = envs;
@@ -87,13 +98,13 @@ function writeCookieMap(map: PinnedEnvsMap, priorityProjectId?: string): void {
 }
 
 function readLegacyLocalMap(): PinnedEnvsMap {
-  if (typeof window === 'undefined') return {};
+  if (typeof window === 'undefined') return createEmptyMap();
   try {
     const raw = window.localStorage.getItem(LEGACY_MAP_STORAGE_KEY);
-    if (!raw) return {};
+    if (!raw) return createEmptyMap();
     return sanitizeMap(JSON.parse(raw));
   } catch {
-    return {};
+    return createEmptyMap();
   }
 }
 
@@ -101,13 +112,12 @@ export function loadProjectPinnedEnvs(
   projectId: string,
   fallbackProjectKey?: string
 ): string[] | null {
-  if (!projectId && !fallbackProjectKey) return null;
+  const candidateIds = [projectId, fallbackProjectKey]
+    .filter((id): id is string => isSafeMapKey(id))
+    .map((id) => id.trim());
+  if (candidateIds.length === 0) return null;
 
   if (typeof window !== 'undefined') {
-    const candidateIds = [projectId, fallbackProjectKey].filter(
-      (id): id is string => Boolean(id && id.trim())
-    );
-
     // 1. Check dedicated per-project localStorage key first (generic then legacy prefix)
     for (const prefix of [STORAGE_KEY_PREFIX, LEGACY_STORAGE_KEY_PREFIX]) {
       for (const id of candidateIds) {
@@ -134,9 +144,8 @@ export function loadProjectPinnedEnvs(
 
   // 3. Fallback to cookie map
   const cookieMap = readCookieMap();
-  if (projectId && cookieMap[projectId]?.length) return cookieMap[projectId];
-  if (fallbackProjectKey && cookieMap[fallbackProjectKey]?.length) {
-    return cookieMap[fallbackProjectKey];
+  for (const id of candidateIds) {
+    if (cookieMap[id]?.length) return cookieMap[id];
   }
 
   return null;
@@ -147,41 +156,46 @@ export function saveProjectPinnedEnvs(
   envKeys: string[],
   fallbackProjectKey?: string
 ): void {
-  const id = projectId || fallbackProjectKey;
-  if (!id) return;
+  const rawId = isSafeMapKey(projectId)
+    ? projectId.trim()
+    : isSafeMapKey(fallbackProjectKey)
+      ? fallbackProjectKey.trim()
+      : '';
+  if (!rawId) return;
   const clean = sanitizeEnvList(envKeys);
   if (clean.length === 0) return;
 
   if (typeof window !== 'undefined') {
     try {
-      window.localStorage.setItem(getProjectPinnedStorageKey(id), JSON.stringify(clean));
+      window.localStorage.setItem(getProjectPinnedStorageKey(rawId), JSON.stringify(clean));
     } catch {
       // Ignore storage quota errors
     }
   }
 
   const cookieMap = readCookieMap();
-  const nextCookieMap: PinnedEnvsMap = { ...cookieMap, [id]: clean };
-  writeCookieMap(nextCookieMap, id);
+  const nextCookieMap = Object.assign(createEmptyMap(), cookieMap, { [rawId]: clean });
+  writeCookieMap(nextCookieMap, rawId);
 }
 
 export function loadPinnedEnvsMap(): PinnedEnvsMap {
   const cookieMap = readCookieMap();
   if (typeof window === 'undefined') return cookieMap;
 
-  const combined: PinnedEnvsMap = { ...cookieMap, ...readLegacyLocalMap() };
+  const combined = createEmptyMap();
+  Object.assign(combined, cookieMap, readLegacyLocalMap());
   try {
     for (const prefix of [LEGACY_STORAGE_KEY_PREFIX, STORAGE_KEY_PREFIX]) {
       for (let i = 0; i < window.localStorage.length; i += 1) {
         const key = window.localStorage.key(i);
         if (!key || !key.startsWith(prefix)) continue;
         const projId = key.slice(prefix.length);
-        if (!projId) continue;
+        if (!isSafeMapKey(projId)) continue;
         const raw = window.localStorage.getItem(key);
         if (!raw) continue;
         const parsed = sanitizeEnvList(JSON.parse(raw));
         if (parsed.length > 0) {
-          combined[projId] = parsed;
+          combined[projId.trim()] = parsed;
         }
       }
     }

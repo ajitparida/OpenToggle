@@ -1,5 +1,5 @@
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,9 @@ import {
   buildProviderAuthHeaders,
   formatUpstreamNonJsonError,
   isHtmlResponseBody,
+  MAX_PROXY_RESPONSE_BYTES,
+  readResponseTextWithLimit,
+  UPSTREAM_RESPONSE_TOO_LARGE_ERROR,
   validateProviderBaseUrlSync,
   verifyPublicProviderHost,
 } from './api/_lib/providers.js';
@@ -15,12 +18,15 @@ import {
   buildClearSessionCookieHeaders,
   buildRefreshedPayload,
   buildSetSessionCookieHeader,
+  checkProxyRateLimit,
   clampProviderQueryParams,
   computeEffectiveExpiry,
   handleSessionRequest,
+  isAiStudioPreviewRuntime,
   isAllowedProviderPath,
   isEmbeddedPreviewRequest,
   isHttpsRequest,
+  isPersistentSecretConfigured,
   isUnsafeProxyPath,
   readSessionFromRequest,
   sanitizeErrorMessage,
@@ -65,6 +71,16 @@ async function handleProviderProxy(req: Request, res: Response) {
     const csrfCheck = verifySameOriginRequest(req);
     if (!csrfCheck.ok) {
       res.status(403).json({ code: 'csrf_rejected', message: csrfCheck.message });
+      return;
+    }
+
+    const rateLimit = checkProxyRateLimit(req);
+    if (!rateLimit.allowed) {
+      res.setHeader('Retry-After', String(rateLimit.retryAfterSec));
+      res.status(429).json({
+        code: 'rate_limited',
+        message: 'Too many proxy requests. Please slow down and try again shortly.',
+      });
       return;
     }
 
@@ -184,6 +200,7 @@ async function handleProviderProxy(req: Request, res: Response) {
 
     // Never follow unexpected upstream redirects from the proxy
     if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+      await upstreamRes.body?.cancel().catch(() => undefined);
       res.status(502).json({
         code: 'unexpected_redirect',
         message: `Upstream ${provider.providerName} API returned an unexpected redirect.`,
@@ -227,7 +244,7 @@ async function handleProviderProxy(req: Request, res: Response) {
       return;
     }
 
-    const rawBody = await upstreamRes.text();
+    const rawBody = await readResponseTextWithLimit(upstreamRes, MAX_PROXY_RESPONSE_BYTES);
     const upstreamCt = (upstreamRes.headers.get('content-type') || '').toLowerCase();
     if (!upstreamRes.ok && isHtmlResponseBody(upstreamCt, rawBody)) {
       res
@@ -245,6 +262,13 @@ async function handleProviderProxy(req: Request, res: Response) {
     );
     res.send(rawBody);
   } catch (err) {
+    if (err instanceof Error && err.message === UPSTREAM_RESPONSE_TOO_LARGE_ERROR) {
+      res.status(502).json({
+        code: 'upstream_response_too_large',
+        message: 'Upstream provider response exceeded the 10MB safety limit.',
+      });
+      return;
+    }
     const message =
       err instanceof Error ? sanitizeErrorMessage(err.message) : 'Unexpected proxy error.';
     res.status(502).json({
@@ -258,10 +282,24 @@ async function createServer() {
   const app = express();
 
   app.disable('x-powered-by');
-  app.use((_req: Request, res: Response, next) => {
+  app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+
+    if (IS_PROD) {
+      if (isHttpsRequest(req)) {
+        res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
+      }
+      if (!isAiStudioPreviewRuntime() && process.env.ALLOW_EMBEDDED_IFRAME !== 'true') {
+        res.setHeader('X-Frame-Options', 'DENY');
+        res.setHeader(
+          'Content-Security-Policy',
+          "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+        );
+      }
+    }
     next();
   });
   app.use(express.json({ limit: '2mb', type: ['application/json', 'application/*+json'] }));
@@ -297,6 +335,49 @@ async function createServer() {
         res.status(404).send('Build output not found. Run npm run build first.');
       }
     });
+  }
+
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+
+    const bodyErr = err as { type?: string; status?: number; statusCode?: number; message?: string };
+    if (bodyErr?.type === 'entity.too.large' || bodyErr?.status === 413) {
+      res.status(413).json({
+        code: 'payload_too_large',
+        message: 'Request body exceeds 2MB limit.',
+      });
+      return;
+    }
+
+    if (err instanceof SyntaxError && (bodyErr?.status === 400 || bodyErr?.statusCode === 400)) {
+      res.status(400).json({
+        code: 'invalid_json',
+        message: 'Malformed JSON request body.',
+      });
+      return;
+    }
+
+    if (req.path.startsWith('/api/')) {
+      const safeMsg =
+        err instanceof Error ? sanitizeErrorMessage(err.message) : 'Unexpected server error.';
+      res.status(500).json({
+        code: 'internal_error',
+        message: safeMsg,
+      });
+      return;
+    }
+
+    next(err);
+  });
+
+  if (IS_PROD && !isPersistentSecretConfigured()) {
+    console.warn(
+      '[Feature Toggle Console] WARNING: SESSION_SECRET is not set (or shorter than 16 characters). ' +
+        'Sessions are using an ephemeral key and will be invalidated on restart or across instances.'
+    );
   }
 
   app.listen(PORT, '0.0.0.0', () => {
