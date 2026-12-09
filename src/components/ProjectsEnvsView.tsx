@@ -13,6 +13,7 @@ import React, { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { Environment, Project } from '../types/featureFlags';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { useSafeTimeout } from '../utils/useSafeTimeout';
 import { maskSecret, normalizeHexColor, slugifyKey } from '../utils/formatters';
 
 interface ProjectsEnvsViewProps {
@@ -41,6 +42,7 @@ export function ProjectsEnvsView({
 
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { schedule: scheduleCopyReset } = useSafeTimeout();
 
   // Create Project state
   const [projName, setProjName] = useState('');
@@ -90,7 +92,7 @@ export function ProjectsEnvsView({
         return;
       }
       setCopiedId(id);
-      window.setTimeout(() => setCopiedId(null), 1500);
+      scheduleCopyReset(() => setCopiedId(null), 1500);
     });
   };
 

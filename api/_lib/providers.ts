@@ -84,12 +84,23 @@ const FORBIDDEN_VERSION_HEADERS = new Set([
   'origin',
   'referer',
   'authorization',
+  'x-api-key',
+  'api-key',
+  'x-auth-token',
+  'accept',
+  'user-agent',
   'content-length',
   'content-type',
   'transfer-encoding',
   'connection',
+  'keep-alive',
+  'te',
+  'upgrade',
+  'forwarded',
   'x-forwarded-for',
   'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-vercel-forwarded-for',
   'x-real-ip',
   'proxy-authorization',
 ]);
@@ -456,6 +467,7 @@ export function normalizePathPrefix(
   const withLeading = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
   if (
     withLeading.includes('..') ||
+    /(?:^|\/)\.(?:\/|$)/.test(withLeading) ||
     withLeading.includes('//') ||
     !/^(\/[a-zA-Z0-9._-]+){1,4}$/.test(withLeading)
   ) {

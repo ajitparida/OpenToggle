@@ -29,6 +29,7 @@ import type {
   TargetingRule,
 } from '../types/featureFlags';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { useSafeTimeout } from '../utils/useSafeTimeout';
 import {
   diffFlagEnvironmentConfig,
   formatVariationValue,
@@ -136,6 +137,7 @@ export function FlagTargetingTab({
   const [jsonText, setJsonText] = useState<string>('');
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
+  const { schedule: scheduleCopyReset } = useSafeTimeout();
 
   // Flow-chart UI toggles
   const [insertMenuOpen, setInsertMenuOpen] = useState(false);
@@ -406,7 +408,7 @@ export function FlagTargetingTab({
     }
     setCopiedJson(true);
     pushToast({ type: 'info', title: 'Targeting JSON copied' });
-    window.setTimeout(() => setCopiedJson(false), 1500);
+    scheduleCopyReset(() => setCopiedJson(false), 1500);
   };
 
   const toggleAllCollapsed = () => {

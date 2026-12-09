@@ -1,31 +1,35 @@
 # Feature Toggle Console
 
-A React + Express + Vercel Serverless feature toggle management console supporting configurable REST API providers (Standard REST v2, Flagsmith, Unleash, GrowthBook, Split / Harness FME, or any custom HTTPS flag provider) through a hardened server-side proxy, plus an interactive local Sandbox mode.
+A React + Express + Vercel Serverless feature toggle management console supporting configurable REST API providers (**LaunchDarkly / Standard REST v2**, **Flagsmith**, **Unleash**, **GrowthBook**, **Split / Harness FME**, or any custom HTTPS flag provider) through a hardened server-side proxy, plus an interactive local Sandbox mode.
 
 ## Features
 
 - **Multi-Provider API Configuration**
-  - Connect to built-in provider presets (**Standard REST v2**, **Flagsmith**, **Unleash**, **GrowthBook**, **Split / Harness FME**) or configure a **Custom Provider** with any public HTTPS API Base URL, path prefix, authentication header (`Authorization`, `X-API-Key`, `Api-Key`, `X-Auth-Token`), auth scheme (`Raw`, `Bearer`, `Token`, `Api-Key`), and optional API version header.
-  - Backwards-compatible proxy routes (`/api/provider/*` and legacy `/api/ld/*`) and automatic session cookie upgrades ensure existing integrations keep working seamlessly.
-- **Flags Matrix & Pin Environment Menu**
+  - Connect to built-in provider presets (**Standard REST v2 / LaunchDarkly**, **Flagsmith**, **Unleash**, **GrowthBook**, **Split / Harness FME**) or configure a **Custom Provider** with any public HTTPS API Base URL, path prefix, authentication header (`Authorization`, `X-API-Key`, `Api-Key`, `X-Auth-Token`), auth scheme (`Raw`, `Bearer`, `Token`, `Api-Key`), and optional API version header.
+  - Backwards-compatible proxy routes (`/api/provider/*` and legacy `/api/ld/*`) and automatic session cookie upgrades (`v2` -> `v3`) ensure existing integrations keep working seamlessly.
+- **Flags Matrix, Sparklines & Pin Environment Menu**
   - Starts with your project's first environment pinned for fast initial loading.
-  - Use the **Pin Environment** menu in the Flags list view header (or the `+` column header button) to search, toggle visibility for individual environments, show all, reset to 1, or create new environments.
+  - Use the **Pin Environment** menu in the Flags list header (or the `+` column header button) to search, toggle visibility for individual environments, show all, reset to 1, or create new environments.
   - Pinned environment selections are persisted per project ID in `localStorage` (`ft_pinned_envs:<projectId>`) with a compact `SameSite=Lax` cookie backup (with automatic migration from legacy keys).
   - Queries only pinned environments in lightweight summary mode (`env=...&summary=1`), incrementally fetches newly pinned columns without reloading the whole table, and loads archived flags on demand.
+  - Includes 30-day **Activity Sparklines** per flag with hover tooltips, tokenized search (`status:on|off`, `is:temporary|permanent`, `kind:boolean`, `tag:...`), sorting, tag filtering, targeting status filters, lifecycle tabs (`Active`, `Temporary`, `Archived`), and bulk archive actions.
 - **Flow-Chart Flag Targeting & Inspector**
-  - Visual flow-chart targeting editor with a `Visual | JSON` switcher, prerequisites, individual targets, targeting rules, percentage rollouts, default rule, and floating `Review and save` workflow.
-  - Synchronized pinned environment strip and collapsible right-hand inspector sidebar with inline Description, Tags, SDK availability, and Permanent flag toggles.
-- **Audiences & Governance**
-  - Reusable **Segments** management and **Contexts** browser with live flag evaluation preview.
-  - Date-grouped **Change history** (Audit Log) with resource/project/flag/environment/action filters, member filtering, and expandable JSON details, plus a slide-over Change History drawer per flag.
-  - **Projects & Environments** management including SDK/Mobile key inspection, key rotation, and environment creation.
-- **Session Lifecycle & Multi-Tab Sync**
+  - Visual flow-chart targeting editor with a `Visual | JSON` switcher, live JSON schema validation, prerequisites, individual targets, targeting rules, percentage rollouts, default rule, evaluation simulator, and floating `Review and save` workflow.
+  - Synchronized pinned environment strip and collapsible right-hand inspector sidebar (plus mobile inspector sheet) with inline Description, Tags, SDK availability, and Permanent flag toggles.
+- **Audiences, Change History & Side-by-Side Audit Diff**
+  - Reusable **Segments** management and **Contexts** browser with live flag evaluation preview and sandbox context creation.
+  - Date-grouped **Change history** (Audit Log) with resource/project/flag/environment/action/member filters, pagination (`Load older`), and a slide-over Change History drawer per flag.
+  - **Side-by-side Split JSON Diff & Summary View** (`AuditDiffPanel`) that isolates the target environment and filters out unrelated sibling-environment metadata noise so only actual edits are highlighted in red/green, with one-click `Copy JSON`.
+  - **Projects & Environments** management including guardrail configuration (`Critical`, `Require comments`, `Confirm changes`), SDK/Mobile key inspection, key rotation, and environment creation.
+- **Live API Health & Session Lifecycle**
+  - Real-time provider connectivity and latency indicator (`/api/health`) with browser offline/online detection, tab-visibility re-probing, and manual refresh.
   - Defaults to **1 day** persistence when connecting an API key (with **Session only** capped at 12 hours server-side, **7 days**, and **30 days** max lifetime).
   - Enforces a **7-day sliding idle timeout** and a **30-day hard total lifetime cap** from initial sign-in even across extensions.
-  - Displays a calm **24-hour early expiration notice** that escalates to an urgent **5-minute live countdown** with one-click session extension.
-  - Uses `BroadcastChannel` (`ft_console_session_sync`) so disconnecting or expiring in one tab flips all other open tabs to Sandbox Mode immediately.
-- **Quick Navigation**
-  - Global `Cmd+K` / `Ctrl+K` command palette across flags, views, projects, environments, and actions.
+  - Displays a calm **24-hour early expiration notice** that escalates to an urgent **5-minute live countdown** with one-click session extension (`+1d`, `+7d`, `+30d`).
+  - Uses `BroadcastChannel` (`ft_console_session_sync`) with strict payload validation so disconnecting or expiring in one tab flips all other open tabs to Sandbox Mode immediately.
+- **Responsive Shell & Keyboard Navigation**
+  - Adaptive desktop `Sidebar` + `TopBar` and mobile `MobileTopHeader` + `MobileBottomTabBar` workspace sheet.
+  - Global shortcuts: `Cmd+K` / `Ctrl+K` (Command Palette), `/` or `Cmd+/` (focus primary search, `Esc` to blur), `?` (Keyboard Shortcuts modal), `1`–`5` and `G` chords (`G F`, `G S`, `G C`, `G H`, `G P`).
 
 ## Security Model
 
@@ -41,16 +45,32 @@ A React + Express + Vercel Serverless feature toggle management console supporti
 | Environment | Cookie Name | Attributes | Rationale |
 | --- | --- | --- | --- |
 | **Production HTTPS** (top-level, e.g. Vercel) | `__Secure-ft_console_session` | `Path=/; HttpOnly; Secure; SameSite=Lax` | Prevents cross-site cookie attachment by default while preserving top-level navigation. |
-| **Embedded Iframe Preview** (cross-site HTTPS) | `__Secure-ft_console_session` | `Path=/; HttpOnly; Secure; SameSite=None; Partitioned` | Required for third-party iframe previews (CHIPS partitioned cookie); pairs with an in-memory sealed header fallback when iframes block cookies. |
+| **Embedded Iframe Preview** (cross-site HTTPS) | `__Secure-ft_console_session` | `Path=/; HttpOnly; Secure; SameSite=None; Partitioned` | Required for third-party iframe previews (CHIPS partitioned cookie); pairs with an in-memory sealed header fallback (`X-FT-Session`) when iframes block cookies. |
 | **Local HTTP Development** (`localhost`) | `ft_console_session` | `Path=/; HttpOnly; SameSite=Lax` | Browsers reject `Secure` and `__Secure-` cookies over plain HTTP. |
 
-### Proxy Hardening (`/api/provider/*` & `/api/session`)
+### Proxy, CSRF & Transport Hardening (`/api/provider/*` & `/api/session`)
 
-- **SSRF & Upstream URL Validation**: Configurable provider URLs must use `https://`, resolve to public routable IPs (blocking loopback, RFC1918 private networks, link-local/cloud metadata ranges, IP literals, and non-standard ports), and disable automatic redirects (`redirect: 'manual'`).
-- **Strict Path Allowlist & Header Pinning**: `/api/provider/*` (and backwards-compatible `/api/ld/*`) only permits allowed feature flag management API routes, rejects path traversal, restricts auth headers/schemes to strict allowlists, and binds upstream host resolution strictly to the server-sealed session.
-- **Oracle Rate Limiting**: `POST /api/session` enforces a per-IP sliding-window rate limit (8 attempts per 5 minutes, returning `429` + `Retry-After`) so it cannot be abused to test stolen keys.
-- **Credential-Free Logs**: `Authorization`, `X-API-Key`, `Cookie`, and session headers are never logged; error messages are sanitized against credential patterns before returning or logging.
+- **Same-Origin & CSRF Protection**: All cookie-authenticated routes (`/api/session` and `/api/provider/*`, including `GET`) require the custom header `X-Requested-With: ft-console`, verify `Origin` (or `Referer` fallback) against the server host, and reject `Sec-Fetch-Site: cross-site` outside explicitly allowed embedded previews.
+- **SSRF & Upstream URL Validation**: Configurable provider URLs must use `https://`, resolve to public routable IPv4/IPv6 addresses (blocking loopback, RFC1918 private networks, CGNAT, link-local/cloud metadata ranges, 6to4/mapped private ranges, IP literals, and non-standard ports), and disable automatic redirects (`redirect: 'manual'`).
+- **Strict Path Allowlist & Header Pinning**: `/api/provider/*` (and backwards-compatible `/api/ld/*`) only permits allowed feature flag management API routes, rejects path traversal and encoded URL tricks, clamps query parameters (such as audit log `limit`), restricts auth headers/schemes to strict allowlists, and binds upstream host resolution strictly to the server-sealed session.
+- **Rate Limiting & Payload Caps**: Sliding-window per-IP rate limits with bounded IP map pruning protect `POST /api/session`, `PATCH /api/session`, and `/api/provider/*` (returning `429` + `Retry-After`). Request JSON bodies are capped at `2MB` (`413`) and upstream proxy responses are streamed with a strict `10MB` cap (`502`).
+- **Security Headers & Credential-Free Logs**: Responses enforce `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, `Cache-Control: no-store, private` on `/api/*`, plus production `Strict-Transport-Security`, `X-Frame-Options: DENY`, and a strict `Content-Security-Policy`. `Authorization`, `X-API-Key`, `Cookie`, and session headers are never logged; error messages are sanitized against credential patterns and non-JSON HTML upstream errors are safely formatted.
 - **Distinct Status Handling**: Only **`401 Unauthorized`** clears the session cookie and forces disconnect. **`403 Forbidden`** (insufficient permissions) and **`429 Too Many Requests`** (rate limited) preserve the active session and surface clear feedback.
+
+### Environment Variables
+
+See `.env.example` for all supported variables:
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `SESSION_SECRET` | Recommended (Prod) | 32+ random bytes (`openssl rand -base64 32`) derived via HKDF-SHA256 to seal session cookies across restarts/cold starts. |
+| `SESSION_SECRET_KID` | Optional | Key identifier for `SESSION_SECRET` (defaults to `k1`). Bump on rotation. |
+| `SESSION_SECRET_PREVIOUS` | Optional | Previous secret accepted during zero-downtime key rotation (auto re-seals under primary key). |
+| `SESSION_SECRET_PREVIOUS_KID` | Optional | Optional key identifier for `SESSION_SECRET_PREVIOUS`. |
+| `TRUST_PROXY` | Optional | Set to `true` **only** when self-hosting behind a trusted reverse proxy (nginx, ALB, Caddy) that rewrites `X-Forwarded-Proto` and `X-Forwarded-For`. |
+| `ALLOW_EMBEDDED_IFRAME` | Optional | Set to `true` only if intentionally embedding production builds in a cross-site iframe. |
+| `FLAG_API_US_BASE_URL` / `FLAG_API_EU_BASE_URL` | Optional | Server-side HTTPS default base URL overrides for US/EU REST v2 presets. |
+| `VITE_FLAG_API_US_URL` / `VITE_FLAG_API_EU_URL` | Optional | Client-side HTTPS default base URL overrides for US/EU REST v2 presets. |
 
 ### `SESSION_SECRET` Zero-Downtime Rotation Procedure
 
@@ -66,21 +86,43 @@ A React + Express + Vercel Serverless feature toggle management console supporti
 ## Scripts
 
 ```bash
-npm install      # Install dependencies
-npm run dev      # Start Express + Vite dev server on port 3000
-npm run lint     # Type-check with tsc --noEmit
-npm run build    # Build production client bundle into dist/
-npm run start    # Start production server on port 3000
+npm install            # Install dependencies
+npm run dev            # Start Express + Vite dev server on port 3000
+npm run lint           # Type-check with tsc --noEmit
+npm run test           # Run full Vitest test suite once
+npm run test:watch     # Run Vitest in interactive watch mode
+npm run test:coverage  # Run tests with V8 coverage & enforced thresholds
+npm run build          # Build production client bundle into dist/
+npm run start          # Start production server on port 3000
 ```
+
+## Automated Testing & Coverage
+
+The repository includes a full-stack automated test suite built with **Vitest**, **@vitest/coverage-v8**, and **React Testing Library** (`jsdom`), configured in `vitest.config.ts`.
+
+- **Test Suite (`tests/`)**: 16 test files covering 110+ test cases across:
+  - `tests/api/` — SSRF/DNS validation, provider presets, AES-256-GCM session crypto & key rotation, CSRF/origin checks, rate limiting, health probes, and Vercel proxy routing.
+  - `tests/config/` — Client provider registry and defaults.
+  - `tests/utils/` — Audit diff isolation, formatters, clipboard, flag lifecycle, keyboard shortcuts, lazy chunk retry, pinned env storage, and query cache.
+  - `tests/services/` — Local sandbox engine and typed provider API client (`FlagApiClient`).
+  - `tests/context/` — `ToastContext` and `WorkspaceContext` (live/sandbox sessions, `BroadcastChannel` sync, shortcuts, environment pinning).
+  - `tests/components/` — App shell, navigation, command palette, keyboard shortcuts modal, review-and-save modal, session expiry banner, flags list & sparklines, create flag drawer, flag detail tabs (targeting, variations, settings), segments, contexts, projects/environments, audit log/diff panel, and connection modal.
+- **Enforced Tiered V8 Coverage Thresholds** (statements, lines, functions):
+  - **Core logic >= 90%**: `api/**/*.ts`, `src/utils/**/*.ts`, `src/config/**/*.ts`, `src/services/**/*.ts`, `src/context/**/*.{ts,tsx}`
+  - **React UI >= 75%**: `src/components/**/*.{ts,tsx}`, `src/App.tsx`
 
 ## Project Structure
 
-- `api/_lib/providers.ts` — Server-side provider presets, HTTPS/DNS SSRF validator, and auth header builder.
-- `api/_lib/sessionCrypto.ts` — Shared HKDF-SHA256 / AES-256-GCM session engine, key rotation, rate limiter, path allowlist, and `/api/session` handler.
+- `api/_lib/providers.ts` — Server-side provider presets, HTTPS/DNS SSRF validator, upstream response size limiter, HTML error sanitizer, and auth header builder.
+- `api/_lib/sessionCrypto.ts` — Shared HKDF-SHA256 / AES-256-GCM session engine, key rotation, CSRF/same-origin checker, rate limiter, path allowlist, query clamping, and `/api/session` handler.
 - `api/_lib/healthCheck.ts` — Provider-aware connectivity and latency health probe handler.
-- `api/proxy.ts` — Unified Vercel Serverless entrypoint handling `/api/session`, `/api/health`, `/api/provider/*`, and legacy `/api/ld/*`.
-- `server.ts` — Express 4 server with `/api/session`, `/api/health`, `/api/provider/*`, legacy `/api/ld/*`, and Vite middleware (dev) / `dist/` static hosting (prod).
+- `api/_lib/proxyHandler.ts` — Shared hardened provider REST API proxy logic used identically by Express and Vercel Serverless.
+- `api/proxy.ts` — Unified Vercel Serverless entrypoint routing `/api/session`, `/api/health`, `/api/provider/*`, and legacy `/api/ld/*`.
+- `server.ts` — Express 4 server with security headers, `/api/session`, `/api/health`, `/api/provider/*`, legacy `/api/ld/*`, JSON error handling, and Vite middleware (dev) / `dist/` static hosting (prod).
 - `src/config/providers.ts` — Client-side provider preset registry and auth configuration options.
-- `src/context/WorkspaceContext.tsx` — Global mode (sandbox/live), active provider configuration, session lifecycle, `BroadcastChannel` tab sync, project/environment state, per-project pinned environments, command palette, review-and-save modal, and toasts.
-- `src/services/flagApiClient.ts` — Provider-agnostic typed feature toggle REST API client with response normalization, pagination, patch helpers, and sandbox routing.
-- `src/components/` — Modular UI views (`FlagsListView`, `FlagDetailView`, `FlagTargetingTab`, `AuditLogView`, `SegmentsView`, `ContextsView`, `ProjectsEnvsView`, `Sidebar`, `CommandPaletteModal`, `ConnectionModal`, `SessionExpiryBanner`, `ReviewSaveModal`, `CreateFlagDrawer`).
+- `src/context/ToastContext.tsx` — Dedicated toast notification provider and action hooks.
+- `src/context/WorkspaceContext.tsx` — Global mode (sandbox/live), active provider configuration, session lifecycle, `BroadcastChannel` tab sync, API health monitoring, project/environment state, per-project pinned environments, keyboard shortcuts, command palette, and review-and-save modal state.
+- `src/services/` — Typed provider REST client (`flagApiClient.ts`), local sandbox engine (`sandboxEngine.ts`), and seed data (`sandboxData.ts`).
+- `src/utils/` — Audit diff engine (`auditDiff.ts`), pinned environment persistence (`pinnedEnvsStorage.ts`), query cache (`queryCache.ts`), lazy chunk retry (`lazyWithRetry.ts`), flag lifecycle helpers (`flagLifecycle.ts`), formatters (`formatters.ts`), keyboard helpers (`keyboard.ts`), clipboard utilities (`clipboard.ts`), and unmount-safe timer hook (`useSafeTimeout.ts`).
+- `src/components/` — Modular UI views and modals (`FlagsListView`, `FlagListItem`, `FlagActivitySparkline`, `FlagDetailView`, `FlagTargetingTab`, `FlagVariationsTab`, `FlagSettingsTab`, `CreateFlagDrawer`, `AuditLogView`, `AuditDiffPanel`, `SegmentsView`, `ContextsView`, `ProjectsEnvsView`, `Sidebar`, `TopBar`, `MobileNavShell`, `ApiStatusIndicator`, `CommandPaletteModal`, `KeyboardShortcutsModal`, `ConnectionModal`, `SessionExpiryBanner`, `ReviewSaveModal`, `ToastContainer`).
+- `tests/` & `vitest.config.ts` — Full-stack unit, API, context, and React UI test suite and tiered V8 coverage configuration.

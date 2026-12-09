@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import React, { Suspense } from 'react';
 import { copyTextToClipboard } from '../../src/utils/clipboard';
+import { useSafeTimeout } from '../../src/utils/useSafeTimeout';
 import { resolveFlagLifecycle } from '../../src/utils/flagLifecycle';
 import {
   diffFlagEnvironmentConfig,
@@ -23,7 +24,11 @@ import {
   hasOpenModalDialog,
   isEditableTarget,
 } from '../../src/utils/keyboard';
-import { isDynamicImportError, lazyWithRetry } from '../../src/utils/lazyWithRetry';
+import {
+  isDynamicImportError,
+  isStaleReactBundleError,
+  lazyWithRetry,
+} from '../../src/utils/lazyWithRetry';
 import {
   getProjectPinnedStorageKey,
   loadPinnedEnvsMap,
@@ -442,6 +447,15 @@ describe('lazyWithRetry', () => {
     const chunkErr = new Error('oops');
     chunkErr.name = 'ChunkLoadError';
     expect(isDynamicImportError(chunkErr)).toBe(true);
+
+    expect(isStaleReactBundleError('string')).toBe(false);
+    expect(isStaleReactBundleError(new Error('Normal error'))).toBe(false);
+    expect(
+      isStaleReactBundleError(new TypeError("Cannot read properties of null (reading 'useState')"))
+    ).toBe(true);
+    expect(isStaleReactBundleError(new Error('Invalid hook call. Hooks can only be called...'))).toBe(
+      true
+    );
   });
 
   it('retries transient chunk failures and resolves on success', async () => {
@@ -604,5 +618,36 @@ describe('queryCache', () => {
     expect(buildFlagDetailCacheKey('live', 'us', 'proj', 'my-flag')).toBe(
       'flagDetail:live:us:proj:my-flag'
     );
+  });
+});
+
+describe('useSafeTimeout', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('replaces overlapping timers by default and cancels pending timers on unmount', () => {
+    vi.useFakeTimers();
+    const first = vi.fn();
+    const second = vi.fn();
+    const afterUnmount = vi.fn();
+
+    const { result, unmount } = renderHook(() => useSafeTimeout());
+
+    act(() => {
+      result.current.schedule(first, 1000);
+      result.current.schedule(second, 1000);
+    });
+
+    vi.advanceTimersByTime(1000);
+    expect(first).not.toHaveBeenCalled();
+    expect(second).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      result.current.schedule(afterUnmount, 1000, false);
+    });
+    unmount();
+    vi.advanceTimersByTime(2000);
+    expect(afterUnmount).not.toHaveBeenCalled();
   });
 });

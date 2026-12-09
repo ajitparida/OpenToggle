@@ -7,7 +7,12 @@ import { ToastContainer } from './components/ToastContainer';
 import { TopBar } from './components/TopBar';
 import { useWorkspace, WorkspaceProvider } from './context/WorkspaceContext';
 import { hasOpenModalDialog, isEditableTarget } from './utils/keyboard';
-import { isDynamicImportError, lazyWithRetry } from './utils/lazyWithRetry';
+import {
+  isDynamicImportError,
+  isStaleReactBundleError,
+  lazyWithRetry,
+  tryGuardedReload,
+} from './utils/lazyWithRetry';
 
 // Code-split secondary views and heavy drawers/modals with retry + stale-chunk recovery
 const FlagDetailView = lazyWithRetry(() =>
@@ -65,13 +70,16 @@ class ViewErrorBoundary extends Component<ViewErrorBoundaryProps, ViewErrorBound
     }
   }
 
-  componentDidCatch(_error: Error, _info: ErrorInfo) {
-    // Handled by fallback UI
+  componentDidCatch(error: Error, _info: ErrorInfo) {
+    if (isDynamicImportError(error) || isStaleReactBundleError(error)) {
+      tryGuardedReload();
+    }
   }
 
   render() {
     if (this.state.error) {
-      const chunkError = isDynamicImportError(this.state.error);
+      const chunkError =
+        isDynamicImportError(this.state.error) || isStaleReactBundleError(this.state.error);
       return (
         <div className="p-6 max-w-3xl mx-auto w-full">
           <div className="p-5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 flex flex-wrap items-center justify-between gap-4">
@@ -242,22 +250,26 @@ function ConsoleShell() {
       <MobileBottomTabBar />
 
       {/* Lazy-mounted overlays (only download/mount chunk when actually opened) */}
-      <Suspense fallback={null}>
-        {commandPaletteOpen && (
-          <CommandPaletteModal onCreateFlag={() => setCreateFlagOpen(true)} />
-        )}
-        {createFlagOpen && (
-          <CreateFlagDrawer open={createFlagOpen} onClose={() => setCreateFlagOpen(false)} />
-        )}
-        {connectionModalOpen && <ConnectionModal />}
-        {pendingReview && <ReviewSaveModal />}
-        {shortcutsOpen && (
-          <KeyboardShortcutsModal
-            open={shortcutsOpen}
-            onClose={() => setShortcutsOpen(false)}
-          />
-        )}
-      </Suspense>
+      <ViewErrorBoundary
+        resetKey={`modal:${commandPaletteOpen}:${createFlagOpen}:${connectionModalOpen}:${Boolean(pendingReview)}:${shortcutsOpen}`}
+      >
+        <Suspense fallback={null}>
+          {commandPaletteOpen && (
+            <CommandPaletteModal onCreateFlag={() => setCreateFlagOpen(true)} />
+          )}
+          {createFlagOpen && (
+            <CreateFlagDrawer open={createFlagOpen} onClose={() => setCreateFlagOpen(false)} />
+          )}
+          {connectionModalOpen && <ConnectionModal />}
+          {pendingReview && <ReviewSaveModal />}
+          {shortcutsOpen && (
+            <KeyboardShortcutsModal
+              open={shortcutsOpen}
+              onClose={() => setShortcutsOpen(false)}
+            />
+          )}
+        </Suspense>
+      </ViewErrorBoundary>
 
       <SessionExpiryBanner />
       <ToastContainer />

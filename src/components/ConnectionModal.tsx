@@ -40,6 +40,7 @@ import type {
 } from '../types/featureFlags';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { formatExactTimestamp, maskSecret, normalizeHexColor } from '../utils/formatters';
+import { useSafeTimeout } from '../utils/useSafeTimeout';
 
 type SdkLang = 'react' | 'node' | 'js' | 'rest';
 
@@ -116,6 +117,8 @@ export function ConnectionModal() {
   const [sdkLang, setSdkLang] = useState<SdkLang>('react');
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { schedule: scheduleFocus } = useSafeTimeout();
+  const { schedule: scheduleCopyReset } = useSafeTimeout();
 
   useEffect(() => {
     if (connectionModalOpen && !wasOpenRef.current) {
@@ -203,7 +206,7 @@ export function ConnectionModal() {
     setShowAdvanced(false);
     setErrorMsg(null);
     setQuickFillApplied(targetRegion);
-    window.setTimeout(() => {
+    scheduleFocus(() => {
       tokenInputRef.current?.focus();
       tokenInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }, 30);
@@ -223,7 +226,7 @@ export function ConnectionModal() {
       }
       setCopiedId(id);
       pushToast({ type: 'info', title: `${label} copied` });
-      window.setTimeout(() => setCopiedId(null), 1500);
+      scheduleCopyReset(() => setCopiedId(null), 1500);
     });
   };
 

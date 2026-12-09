@@ -27,6 +27,7 @@ import {
 } from '../utils/formatters';
 import { extractEntrySnapshots } from '../utils/auditDiff';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { useSafeTimeout } from '../utils/useSafeTimeout';
 import { AuditDiffPanel } from './AuditDiffPanel';
 
 export type AuditKindFilter = 'all' | 'flag' | 'segment' | 'project' | 'environment';
@@ -151,6 +152,7 @@ export function AuditLogView({
   const [fullEntries, setFullEntries] = useState<Record<string, AuditLogEntry>>({});
   const [loadingDetailIds, setLoadingDetailIds] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { schedule: scheduleCopyReset } = useSafeTimeout();
   const loadSeqRef = useRef(0);
   const entriesRef = useRef<AuditLogEntry[]>([]);
   const fullEntriesRef = useRef<Record<string, AuditLogEntry>>({});
@@ -267,6 +269,7 @@ export function AuditLogView({
 
   const loadOlderLogs = async () => {
     if (entries.length === 0 || loadingMore) return;
+    const seq = loadSeqRef.current;
     const oldestDate = entries[entries.length - 1].date;
     const limit = clampAuditLimit(pageSize);
     setLoadingMore(true);
@@ -281,15 +284,19 @@ export function AuditLogView({
         limit,
         before: oldestDate - 1,
       });
+      if (seq !== loadSeqRef.current) return;
       setEntries((prev) => {
         const seen = new Set(prev.map((e) => e._id));
         return [...prev, ...older.filter((e) => !seen.has(e._id))];
       });
       setHasMore(limit > 0 && older.length === limit);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Unable to load older entries.');
     } finally {
-      setLoadingMore(false);
+      if (seq === loadSeqRef.current) {
+        setLoadingMore(false);
+      }
     }
   };
 
@@ -628,7 +635,7 @@ export function AuditLogView({
       }
       setCopiedId(id);
       pushToast({ type: 'info', title: 'Audit entry ID copied' });
-      window.setTimeout(() => setCopiedId(null), 1500);
+      scheduleCopyReset(() => setCopiedId(null), 1500);
     });
   };
 

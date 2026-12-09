@@ -12,6 +12,7 @@ import {
   sealSession,
   SESSION_EXPIRES_AT_HEADER,
 } from '../../api/_lib/sessionCrypto';
+import { handleProviderProxyRequest } from '../../api/_lib/proxyHandler';
 import proxyHandler from '../../api/proxy';
 
 let proxyIpCounter = 1;
@@ -336,5 +337,135 @@ describe('api/proxy', () => {
     );
     expect(r413.res.statusCode).toBe(413);
     expect(r413.getJson().code).toBe('payload_too_large');
+  });
+
+  it('skips fabricated Express empty JSON bodies on bodyless POST and clamps /auditlog limits', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    // Express bodyless POST (express.json sets req.body = {} without Content-Type/Content-Length)
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ key: 'prod', apiKey: 'sdk-new' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    );
+    const rRotate = makeProxyRes();
+    await handleProviderProxyRequest(
+      makeProxyReq({
+        method: 'POST',
+        url: '/projects/proj1/environments/prod/apiKey',
+        headers: authHeaders(),
+        body: {},
+      }),
+      rRotate.res,
+      { expressParsed: true }
+    );
+    expect(rRotate.res.statusCode).toBe(200);
+    const rotateInit = fetchSpy.mock.calls[0][1] as RequestInit;
+    expect(rotateInit.body).toBeUndefined();
+
+    // Express POST with explicit JSON body still forwards body & clamps /auditlog?limit=500 -> 20
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ items: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    );
+    const rAudit = makeProxyRes();
+    await handleProviderProxyRequest(
+      makeProxyReq({
+        method: 'POST',
+        url: '/auditlog?limit=500',
+        headers: { ...authHeaders(), 'content-type': 'application/json' },
+        body: [{ effect: 'allow', resources: ['proj/p1:env/prod:flag/*'], actions: ['*'] }],
+      }),
+      rAudit.res,
+      { expressParsed: true }
+    );
+    expect(rAudit.res.statusCode).toBe(200);
+    expect(String(fetchSpy.mock.calls[1][0])).toContain('limit=20');
+    const auditInit = fetchSpy.mock.calls[1][1] as RequestInit;
+    expect(typeof auditInit.body).toBe('string');
+  });
+
+  it('blocks duplicate proxy path params, Express query path overrides, single-dot segments, and malformed upstream rate-limit headers', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    // Duplicate __proxy_path parameter pollution rejected
+    const rDup = makeProxyRes();
+    await proxyHandler(
+      makeProxyReq({
+        url: '/api/proxy?__proxy_path=projects&__proxy_path=flags/p1',
+        headers: authHeaders(),
+      }),
+      rDup.res
+    );
+    expect(rDup.res.statusCode).toBe(400);
+    expect(rDup.getJson().code).toBe('invalid_path');
+
+    // Mixed __proxy_path and __ld_path rejected
+    const rMixed = makeProxyRes();
+    await proxyHandler(
+      makeProxyReq({
+        url: '/api/proxy?__proxy_path=projects&__ld_path=flags/p1',
+        headers: authHeaders(),
+      }),
+      rMixed.res
+    );
+    expect(rMixed.res.statusCode).toBe(400);
+
+    // Single-dot segment cannot bypass DELETE /flags/{proj} allowlist restriction
+    const rDotParam = makeProxyRes();
+    await proxyHandler(
+      makeProxyReq({
+        method: 'DELETE',
+        url: '/api/proxy?__proxy_path=flags/proj1/.',
+        headers: authHeaders(),
+      }),
+      rDotParam.res
+    );
+    expect(rDotParam.res.statusCode).toBe(400);
+    expect(rDotParam.getJson().code).toBe('invalid_path');
+
+    const rDotPath = makeProxyRes();
+    await proxyHandler(
+      makeProxyReq({
+        method: 'DELETE',
+        url: '/api/provider/flags/proj1/.',
+        headers: authHeaders(),
+      }),
+      rDotPath.res
+    );
+    expect(rDotPath.res.statusCode).toBe(403);
+    expect(rDotPath.getJson().code).toBe('path_not_allowed');
+
+    // Express ignores client-supplied __proxy_path query override and strips it before forwarding
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ items: [] }), {
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          'x-ratelimit-global-remaining': 'not-a-number',
+          'x-ratelimit-route-remaining': '42',
+          'retry-after': 'bad;header=value',
+        },
+      })
+    );
+    const rExpressOverride = makeProxyRes();
+    await handleProviderProxyRequest(
+      makeProxyReq({
+        url: '/projects?__proxy_path=auditlog',
+        headers: authHeaders(),
+      }),
+      rExpressOverride.res,
+      { expressParsed: true }
+    );
+    expect(rExpressOverride.res.statusCode).toBe(200);
+    const forwardedUrl = String(fetchSpy.mock.calls[0][0]);
+    expect(forwardedUrl).toMatch(/\/api\/v2\/projects$/);
+    expect(forwardedUrl).not.toContain('__proxy_path');
+    expect(rExpressOverride.headers['x-ratelimit-global-remaining']).toBeUndefined();
+    expect(rExpressOverride.headers['x-ratelimit-route-remaining']).toBe('42');
+    expect(rExpressOverride.headers['retry-after']).toBeUndefined();
   });
 });

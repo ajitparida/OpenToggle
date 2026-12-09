@@ -19,6 +19,7 @@ import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { FeatureFlag } from '../types/featureFlags';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { useSafeTimeout } from '../utils/useSafeTimeout';
 import { formatRelativeTime, getInitials } from '../utils/formatters';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
 import {
@@ -108,6 +109,7 @@ export function FlagDetailView() {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
+  const { schedule: scheduleCopyReset } = useSafeTimeout();
   const [advancedOpen, setAdvancedOpen] = useState(true);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
@@ -233,7 +235,7 @@ export function FlagDetailView() {
       }
       setCopiedKey(true);
       pushToast({ type: 'info', title: 'Flag key copied', description: flag.key });
-      window.setTimeout(() => setCopiedKey(false), 1500);
+      scheduleCopyReset(() => setCopiedKey(false), 1500);
     });
   };
 

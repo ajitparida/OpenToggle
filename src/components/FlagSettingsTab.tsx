@@ -3,6 +3,7 @@ import React, { useEffect, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { FeatureFlag, JsonPatchOp } from '../types/featureFlags';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { useSafeTimeout } from '../utils/useSafeTimeout';
 import { slugifyKey } from '../utils/formatters';
 
 interface FlagSettingsTabProps {
@@ -34,6 +35,7 @@ export function FlagSettingsTab({ flag, onFlagUpdated, onFlagDeleted }: FlagSett
   );
   const [deleteConfirm, setDeleteConfirm] = useState('');
   const [deleting, setDeleting] = useState(false);
+  const { schedule: scheduleCopyReset } = useSafeTimeout();
   const [snippetTab, setSnippetTab] = useState<'react' | 'node' | 'curl'>('react');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
@@ -200,7 +202,7 @@ export function FeatureComponent() {
         return;
       }
       setCopiedSnippet(true);
-      window.setTimeout(() => setCopiedSnippet(false), 1500);
+      scheduleCopyReset(() => setCopiedSnippet(false), 1500);
     });
   };
 

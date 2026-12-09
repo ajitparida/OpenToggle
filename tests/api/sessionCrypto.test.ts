@@ -31,6 +31,7 @@ import {
   readRawRequestBody,
   readSessionFromRequest,
   sanitizeErrorMessage,
+  sanitizeRetryAfterHeader,
   SEALED_SESSION_HEADER,
   sealSession,
   SECURE_SESSION_COOKIE_NAME,
@@ -138,6 +139,7 @@ describe('api/_lib/sessionCrypto', () => {
       expect(isValidApiKeyFormat('api-valid-key-123456')).toBe(true);
       expect(isValidApiKeyFormat('')).toBe(false);
       expect(isValidApiKeyFormat('bad\nnewline-token')).toBe(false);
+      expect(isValidApiKeyFormat('api-key-with-emoji-🔑')).toBe(false);
       expect(isValidApiKeyFormat('x'.repeat(513))).toBe(false);
       expect(isValidApiKeyFormat(123)).toBe(false);
 
@@ -151,12 +153,19 @@ describe('api/_lib/sessionCrypto', () => {
       expect(isUnsafeProxyPath('/flags/proj/my-flag')).toBe(false);
       expect(isUnsafeProxyPath('https://evil.com/x')).toBe(true);
       expect(isUnsafeProxyPath('/flags/../admin')).toBe(true);
+      expect(isUnsafeProxyPath('/flags/proj/.')).toBe(true);
+      expect(isUnsafeProxyPath('/./projects')).toBe(true);
       expect(isUnsafeProxyPath('/flags//double')).toBe(true);
       expect(isUnsafeProxyPath('/flags/user@host')).toBe(true);
       expect(isUnsafeProxyPath('/flags/a\\b')).toBe(true);
       expect(isUnsafeProxyPath('/flags/%2e%2e/admin')).toBe(true);
       expect(isUnsafeProxyPath('/flags/%252e%252e/admin')).toBe(true);
       expect(isUnsafeProxyPath('/flags/\x00null')).toBe(true);
+
+      expect(sanitizeRetryAfterHeader('120')).toBe('120');
+      expect(sanitizeRetryAfterHeader('Wed, 21 Oct 2026 07:28:00 GMT')).toBe('Wed, 21 Oct 2026 07:28:00 GMT');
+      expect(sanitizeRetryAfterHeader('bad;injected=1')).toBeNull();
+      expect(sanitizeRetryAfterHeader('')).toBeNull();
 
       expect(isAllowedProviderPath('GET', '/projects')).toBe(true);
       expect(isAllowedProviderPath('PATCH', '/flags/proj1/flag1')).toBe(true);
@@ -174,6 +183,22 @@ describe('api/_lib/sessionCrypto', () => {
       const okSegParams = new URLSearchParams({ limit: '12.9' });
       clampProviderQueryParams('GET', '/segments/p1/prod', okSegParams);
       expect(okSegParams.get('limit')).toBe('12');
+
+      const auditHigh = new URLSearchParams({ limit: '500' });
+      clampProviderQueryParams('GET', '/auditlog', auditHigh);
+      expect(auditHigh.get('limit')).toBe('20');
+
+      const auditNeg = new URLSearchParams({ limit: '-3' });
+      clampProviderQueryParams('POST', '/auditlog', auditNeg);
+      expect(auditNeg.get('limit')).toBe('0');
+
+      const auditNan = new URLSearchParams({ limit: 'abc' });
+      clampProviderQueryParams('GET', '/auditlog', auditNan);
+      expect(auditNan.get('limit')).toBe('20');
+
+      const auditOk = new URLSearchParams({ limit: '15.8' });
+      clampProviderQueryParams('POST', '/auditlog', auditOk);
+      expect(auditOk.get('limit')).toBe('15');
     });
   });
 
@@ -283,6 +308,46 @@ describe('api/_lib/sessionCrypto', () => {
         ).ok
       ).toBe(false);
       expect(verifySameOriginRequest(makeReq({ headers: SAME_ORIGIN_HEADERS })).ok).toBe(true);
+
+      // Reject HTTP Origin/Referer downgrade when request is over HTTPS
+      process.env.TRUST_PROXY = 'true';
+      expect(
+        verifySameOriginRequest(
+          makeReq({
+            headers: {
+              host: 'app.example.com',
+              'x-forwarded-proto': 'https',
+              [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+              origin: 'http://app.example.com',
+            },
+          })
+        ).ok
+      ).toBe(false);
+      expect(
+        verifySameOriginRequest(
+          makeReq({
+            headers: {
+              host: 'app.example.com',
+              'x-forwarded-proto': 'https',
+              [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+              referer: 'http://app.example.com/flags',
+            },
+          })
+        ).ok
+      ).toBe(false);
+      expect(
+        verifySameOriginRequest(
+          makeReq({
+            headers: {
+              host: 'app.example.com',
+              'x-forwarded-proto': 'https',
+              [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+              origin: 'https://app.example.com',
+            },
+          })
+        ).ok
+      ).toBe(true);
+      delete process.env.TRUST_PROXY;
     });
 
     it('reads raw request bodies from pre-parsed body, stream, and rejects oversized payloads', async () => {
@@ -777,6 +842,79 @@ describe('api/_lib/sessionCrypto', () => {
       for (let i = 0; i < 2005; i++) {
         checkProxyRateLimit(makeReq({ ip: `10.${Math.floor(i / 256)}.${i % 256}.1` }));
       }
+    });
+
+    it('handles oversized 413 bodies, non-object JSON payloads, and fallback 3xx redirects cleanly on /api/session', async () => {
+      const provider = buildDefaultServerProviderConfig('rest-v2', 'us');
+      const base30 = createSessionPayload('api-live-123456', provider, 30);
+      const validCookie = `${DEV_SESSION_COOKIE_NAME}=${sealSession(base30)}`;
+
+      // POST oversized body -> 413 payload_too_large (not 502)
+      const rPost413 = makeRes();
+      await handleSessionRequest(
+        makeReq({
+          method: 'POST',
+          ip: '198.51.100.230',
+          headers: SAME_ORIGIN_HEADERS,
+          body: 'x'.repeat(2 * 1024 * 1024 + 32),
+        }),
+        rPost413.res
+      );
+      expect(rPost413.res.statusCode).toBe(413);
+      expect(rPost413.getJson().code).toBe('payload_too_large');
+
+      // POST JSON null -> 400 invalid_json (not 502 TypeError)
+      const rPostNull = makeRes();
+      await handleSessionRequest(
+        makeReq({
+          method: 'POST',
+          ip: '198.51.100.231',
+          headers: SAME_ORIGIN_HEADERS,
+          rawStream: 'null',
+        }),
+        rPostNull.res
+      );
+      expect(rPostNull.res.statusCode).toBe(400);
+      expect(rPostNull.getJson().code).toBe('invalid_json');
+
+      // PATCH oversized body -> 413 payload_too_large
+      const rPatch413 = makeRes();
+      await handleSessionRequest(
+        makeReq({
+          method: 'PATCH',
+          ip: '198.51.100.232',
+          headers: { ...SAME_ORIGIN_HEADERS, cookie: validCookie },
+          body: 'y'.repeat(2 * 1024 * 1024 + 32),
+        }),
+        rPatch413.res
+      );
+      expect(rPatch413.res.statusCode).toBe(413);
+      expect(rPatch413.getJson().code).toBe('payload_too_large');
+
+      // PATCH JSON array -> 400 invalid_json
+      const rPatchArr = makeRes();
+      await handleSessionRequest(
+        makeReq({
+          method: 'PATCH',
+          ip: '198.51.100.233',
+          headers: { ...SAME_ORIGIN_HEADERS, cookie: validCookie },
+          rawStream: '[]',
+        }),
+        rPatchArr.res
+      );
+      expect(rPatchArr.res.statusCode).toBe(400);
+      expect(rPatchArr.getJson().code).toBe('invalid_json');
+
+      // Fallback 302 redirect during verification -> 502 unexpected_redirect (not 302)
+      vi.spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response('forbidden', { status: 403 }))
+        .mockResolvedValueOnce(
+          new Response(null, { status: 302, headers: { location: 'https://evil.example' } })
+        );
+      await expect(verifyProviderCredentials('api-123456', provider)).rejects.toMatchObject({
+        status: 502,
+        code: 'unexpected_redirect',
+      });
     });
   });
 });

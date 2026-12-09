@@ -14,6 +14,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { Clause, ClauseOperator, Segment, SegmentRule } from '../types/featureFlags';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { useSafeTimeout } from '../utils/useSafeTimeout';
 import { formatRelativeTime, slugifyKey } from '../utils/formatters';
 
 interface SegmentsViewProps {
@@ -50,6 +51,7 @@ export function SegmentsView({ createOpen, onCloseCreate, onOpenCreate }: Segmen
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const { schedule: scheduleCopyReset } = useSafeTimeout();
 
   // Selected segment editor state
   const [selectedSegment, setSelectedSegment] = useState<Segment | null>(null);
@@ -263,7 +265,7 @@ export function SegmentsView({ createOpen, onCloseCreate, onOpenCreate }: Segmen
         return;
       }
       setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey(null), 1500);
+      scheduleCopyReset(() => setCopiedKey(null), 1500);
     });
   };
 

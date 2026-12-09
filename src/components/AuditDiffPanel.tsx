@@ -13,6 +13,7 @@ import {
   type SplitDiffRow,
 } from '../utils/auditDiff';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { useSafeTimeout } from '../utils/useSafeTimeout';
 
 type ViewMode = 'summary' | 'split';
 
@@ -160,6 +161,7 @@ export function AuditDiffPanel({ entry, isLoading }: AuditDiffPanelProps) {
   const [viewMode, setViewMode] = useState<ViewMode>('split');
   const [expandedHunkIds, setExpandedHunkIds] = useState<Record<string, boolean>>({});
   const [copiedJson, setCopiedJson] = useState(false);
+  const { schedule: scheduleCopyReset } = useSafeTimeout();
 
   const diff = useMemo(() => computeAuditDiff(entry), [entry]);
   const splitBlocks = diff.splitBlocks;
@@ -170,7 +172,7 @@ export function AuditDiffPanel({ entry, isLoading }: AuditDiffPanelProps) {
     void copyTextToClipboard(rawJson).then((ok) => {
       if (!ok) return;
       setCopiedJson(true);
-      window.setTimeout(() => setCopiedJson(false), 1500);
+      scheduleCopyReset(() => setCopiedJson(false), 1500);
     });
   };
 

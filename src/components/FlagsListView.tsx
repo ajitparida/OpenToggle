@@ -31,6 +31,7 @@ import { copyTextToClipboard } from '../utils/clipboard';
 import { resolveFlagLifecycle } from '../utils/flagLifecycle';
 import { normalizeHexColor, slugifyKey } from '../utils/formatters';
 import { buildFlagsCacheKey, queryCache } from '../utils/queryCache';
+import { useSafeTimeout } from '../utils/useSafeTimeout';
 import {
   type FlagRowHandlers,
   MemoizedDesktopFlagRow,
@@ -123,6 +124,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
   const [sortBy, setSortBy] = useState<FlagSortOrder>('name-asc');
   const [visibleLimit, setVisibleLimit] = useState<number>(WINDOW_BATCH_SIZE);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const { schedule: scheduleCopyReset } = useSafeTimeout();
   const [togglingCell, setTogglingCell] = useState<string | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<Record<string, boolean>>({});
   const [openMenuFlagKey, setOpenMenuFlagKey] = useState<string | null>(null);
@@ -298,6 +300,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
   const loadMissingEnvsIncremental = useCallback(
     async (missingEnvs: string[], allTargetEnvs: string[]) => {
       if (!activeProjectKey || missingEnvs.length === 0) return;
+      const startSeq = activeReqSeqRef.current;
       const targetProjectKey = activeProjectKey;
       setLoadingEnvKeys((prev) => {
         const next = { ...prev };
@@ -312,7 +315,12 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
             summary: true,
           })
         );
-        if (activeProjectKeyRef.current !== targetProjectKey) return;
+        if (
+          startSeq !== activeReqSeqRef.current ||
+          activeProjectKeyRef.current !== targetProjectKey
+        ) {
+          return;
+        }
         const byKey = new Map(fetched.map((f) => [f.key, f]));
         setActiveFlags((prev) => {
           const nextFlags =
@@ -345,7 +353,12 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
           loadedContextRef.current.envKeys.add(k);
         }
       } catch (err) {
-        if (activeProjectKeyRef.current !== targetProjectKey) return;
+        if (
+          startSeq !== activeReqSeqRef.current ||
+          activeProjectKeyRef.current !== targetProjectKey
+        ) {
+          return;
+        }
         pushToast({
           type: 'error',
           title: 'Failed to load environment column',
@@ -706,10 +719,10 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
         if (withToast) {
           pushToast({ type: 'info', title: 'Flag key copied', description: key });
         }
-        window.setTimeout(() => setCopiedKey(null), 1500);
+        scheduleCopyReset(() => setCopiedKey(null), 1500);
       });
     },
-    [pushToast]
+    [pushToast, scheduleCopyReset]
   );
 
   const handleToggleFlagInEnv = useCallback(

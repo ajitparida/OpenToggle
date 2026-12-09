@@ -215,8 +215,28 @@ describe('api/_lib/providers', () => {
       expect(
         validateProviderConfigInput({
           providerId: 'rest-v2',
+          apiPathPrefix: '/api/./v2',
+        }).ok
+      ).toBe(false);
+      expect(
+        validateProviderConfigInput({
+          providerId: 'rest-v2',
           apiVersionHeader: 'Authorization',
           apiVersionValue: '1',
+        }).ok
+      ).toBe(false);
+      expect(
+        validateProviderConfigInput({
+          providerId: 'rest-v2',
+          apiVersionHeader: 'X-API-Key',
+          apiVersionValue: '1',
+        }).ok
+      ).toBe(false);
+      expect(
+        validateProviderConfigInput({
+          providerId: 'rest-v2',
+          apiVersionHeader: 'X-Forwarded-Proto',
+          apiVersionValue: 'https',
         }).ok
       ).toBe(false);
       expect(

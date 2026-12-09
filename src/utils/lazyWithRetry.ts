@@ -15,11 +15,25 @@ export function isDynamicImportError(error: unknown): boolean {
   );
 }
 
+/**
+ * Detects duplicate-React hook crashes caused when an open browser tab loads a
+ * freshly pre-bundled lazy chunk after a Vite dev server restart (mismatched ?v= hash).
+ */
+export function isStaleReactBundleError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const msg = error.message || '';
+  return (
+    /Cannot read properties of null \(reading 'use(?:State|Effect|Ref|Context|Memo|Callback|Id|Reducer|LayoutEffect)'\)/.test(
+      msg
+    ) || msg.includes('Invalid hook call')
+  );
+}
+
 function wait(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-function tryGuardedReload(): boolean {
+export function tryGuardedReload(): boolean {
   if (typeof window === 'undefined') return false;
   try {
     const lastReloadRaw = window.sessionStorage.getItem(RELOAD_GUARD_KEY);

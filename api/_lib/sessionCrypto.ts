@@ -270,7 +270,7 @@ export function isValidApiKeyFormat(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 512) return false;
-  if (/[\r\n\x00-\x1f\x7f]/.test(trimmed)) return false;
+  if (/[^\x20-\x7e]/.test(trimmed)) return false;
   return true;
 }
 
@@ -683,14 +683,26 @@ export function verifySameOriginRequest(
   }
 
   const expectedHost = getRequestExpectedHost(req);
+  const isLoopbackHost =
+    expectedHost.startsWith('localhost') ||
+    expectedHost.startsWith('127.0.0.1') ||
+    expectedHost.startsWith('[::1]');
+  const requireHttps = isHttpsRequest(req) && !isLoopbackHost;
   const originHeader = getHeader(req, 'origin')?.trim();
   if (originHeader) {
     try {
-      const originHost = new URL(originHeader).host.toLowerCase();
+      const originUrl = new URL(originHeader);
+      const originHost = originUrl.host.toLowerCase();
       if (!expectedHost || originHost !== expectedHost) {
         return {
           ok: false,
           message: 'Cross-origin request rejected.',
+        };
+      }
+      if (requireHttps && originUrl.protocol !== 'https:') {
+        return {
+          ok: false,
+          message: 'Insecure request origin rejected.',
         };
       }
     } catch {
@@ -703,11 +715,18 @@ export function verifySameOriginRequest(
     const refererHeader = getHeader(req, 'referer')?.trim();
     if (refererHeader) {
       try {
-        const refererHost = new URL(refererHeader).host.toLowerCase();
+        const refererUrl = new URL(refererHeader);
+        const refererHost = refererUrl.host.toLowerCase();
         if (!expectedHost || refererHost !== expectedHost) {
           return {
             ok: false,
             message: 'Cross-origin referer rejected.',
+          };
+        }
+        if (requireHttps && refererUrl.protocol !== 'https:') {
+          return {
+            ok: false,
+            message: 'Insecure request referer rejected.',
           };
         }
       } catch {
@@ -766,6 +785,7 @@ export function isUnsafeProxyPath(pathValue: string): boolean {
   return (
     /^https?:\/\//i.test(pathValue) ||
     pathValue.includes('..') ||
+    /(?:^|\/)\.(?:\/|$)/.test(pathValue) ||
     pathValue.includes('//') ||
     pathValue.includes('@') ||
     pathValue.includes('\\') ||
@@ -787,6 +807,7 @@ export function isAllowedProviderPath(method: string, normalizedPath: string): b
 
 const SEGMENTS_LIST_PATTERN = new RegExp(`^/segments/${SEG}/${SEG}$`);
 export const SEGMENTS_MAX_LIMIT = 50;
+export const AUDIT_LOG_MAX_LIMIT = 20;
 
 export function clampProviderQueryParams(
   method: string,
@@ -807,6 +828,23 @@ export function clampProviderQueryParams(
         searchParams.set('limit', String(SEGMENTS_MAX_LIMIT));
       } else if (parsed > SEGMENTS_MAX_LIMIT) {
         searchParams.set('limit', String(SEGMENTS_MAX_LIMIT));
+      } else {
+        searchParams.set('limit', String(Math.trunc(parsed)));
+      }
+    }
+    return;
+  }
+
+  if ((upperMethod === 'GET' || upperMethod === 'POST') && cleanPath === '/auditlog') {
+    const rawLimit = searchParams.get('limit');
+    if (rawLimit !== null) {
+      const parsed = Number(rawLimit);
+      if (!Number.isFinite(parsed)) {
+        searchParams.set('limit', String(AUDIT_LOG_MAX_LIMIT));
+      } else if (parsed < 0) {
+        searchParams.set('limit', '0');
+      } else if (parsed > AUDIT_LOG_MAX_LIMIT) {
+        searchParams.set('limit', String(AUDIT_LOG_MAX_LIMIT));
       } else {
         searchParams.set('limit', String(Math.trunc(parsed)));
       }
@@ -985,7 +1023,12 @@ export async function verifyProviderCredentials(
       try {
         const primaryText = await readResponseTextWithLimit(primaryRes, MAX_VERIFY_RESPONSE_BYTES);
         const identity = JSON.parse(primaryText) as VerifiedCallerIdentity;
-        if (identity.memberId) {
+        if (
+          typeof identity.memberId === 'string' &&
+          /^[a-zA-Z0-9._-]{1,128}$/.test(identity.memberId) &&
+          identity.memberId !== '.' &&
+          identity.memberId !== '..'
+        ) {
           try {
             const memberRes = await fetch(
               `${basePrefix}/members/${encodeURIComponent(identity.memberId)}`,
@@ -1063,9 +1106,16 @@ export async function verifyProviderCredentials(
         fallbackRes.headers.get('retry-after') || undefined
       );
     }
+    if (fallbackRes.status >= 300 && fallbackRes.status < 400) {
+      throw new UpstreamVerifyError(
+        `Upstream ${providerLabel} API returned an unexpected redirect.`,
+        502,
+        'unexpected_redirect'
+      );
+    }
     throw new UpstreamVerifyError(
       `Your API key does not have permission to access projects on ${providerLabel} (${fallbackRes.status}).`,
-      fallbackRes.status,
+      fallbackRes.status >= 400 ? fallbackRes.status : 502,
       'forbidden'
     );
   }
@@ -1083,6 +1133,23 @@ export async function verifyProviderCredentials(
     primaryRes.status >= 400 ? primaryRes.status : 502,
     'verification_failed'
   );
+}
+
+export function sanitizeRetryAfterHeader(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (/^\d{1,8}$/.test(trimmed)) return trimmed;
+  if (/^[A-Za-z0-9 ,:+-]{1,64}$/.test(trimmed)) return trimmed;
+  return null;
+}
+
+function parseJsonObjectBody(rawBody: string | undefined): Record<string, unknown> {
+  if (!rawBody) return {};
+  const parsed: unknown = JSON.parse(rawBody);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new SyntaxError('JSON payload must be an object.');
+  }
+  return parsed as Record<string, unknown>;
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown) {
@@ -1219,7 +1286,7 @@ export async function handleSessionRequest(
 
     try {
       const rawBody = await readRawRequestBody(req);
-      const parsed = (rawBody ? JSON.parse(rawBody) : {}) as Record<string, unknown>;
+      const parsed = parseJsonObjectBody(rawBody);
 
       const apiKey = parsed.apiKey;
       if (!isValidApiKeyFormat(apiKey)) {
@@ -1279,9 +1346,17 @@ export async function handleSessionRequest(
         sealedSession: isEmbedded ? sealed : undefined,
       });
     } catch (err) {
+      if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
+        sendJson(res, 413, {
+          code: 'payload_too_large',
+          message: 'Request body exceeds 2MB limit.',
+        });
+        return;
+      }
       if (err instanceof UpstreamVerifyError) {
-        if (err.retryAfter) {
-          res.setHeader('Retry-After', err.retryAfter);
+        const safeRetryAfter = sanitizeRetryAfterHeader(err.retryAfter);
+        if (safeRetryAfter) {
+          res.setHeader('Retry-After', safeRetryAfter);
         }
         sendJson(res, err.status, { code: err.code, message: err.message });
         return;
@@ -1330,7 +1405,7 @@ export async function handleSessionRequest(
 
     try {
       const rawBody = await readRawRequestBody(req);
-      const parsed = (rawBody ? JSON.parse(rawBody) : {}) as Record<string, unknown>;
+      const parsed = parseJsonObjectBody(rawBody);
       const extendDays = parseExtendDurationDays(parsed.rememberDays);
       if (!extendDays) {
         sendJson(res, 400, {
@@ -1379,12 +1454,20 @@ export async function handleSessionRequest(
         sealedSession: isEmbedded ? sealed : undefined,
       });
     } catch (err) {
+      if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
+        sendJson(res, 413, {
+          code: 'payload_too_large',
+          message: 'Request body exceeds 2MB limit.',
+        });
+        return;
+      }
       if (err instanceof UpstreamVerifyError) {
         if (err.status === 401) {
           res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
         }
-        if (err.retryAfter) {
-          res.setHeader('Retry-After', err.retryAfter);
+        const safeRetryAfter = sanitizeRetryAfterHeader(err.retryAfter);
+        if (safeRetryAfter) {
+          res.setHeader('Retry-After', safeRetryAfter);
         }
         sendJson(res, err.status, { code: err.code, message: err.message });
         return;
