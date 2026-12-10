@@ -6,6 +6,7 @@ import {
   buildProviderAuthHeaders,
   getServerProviderPreset,
   MAX_VERIFY_RESPONSE_BYTES,
+  pinnedHttpsFetch,
   readResponseTextWithLimit,
   validateProviderBaseUrlSync,
   validateProviderConfigInput,
@@ -1011,12 +1012,16 @@ export async function verifyProviderCredentials(
   const providerLabel = provider.providerName || preset.name;
 
   const primaryUrl = `${basePrefix}${preset.healthAuthPath}`;
-  const primaryRes = await fetch(primaryUrl, {
-    method: 'GET',
-    headers,
-    redirect: 'manual',
-    signal: AbortSignal.timeout(15_000),
-  });
+  const primaryRes = await pinnedHttpsFetch(
+    primaryUrl,
+    {
+      method: 'GET',
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    },
+    dnsCheck.addresses
+  );
 
   if (primaryRes.ok) {
     if (provider.providerId === 'rest-v2') {
@@ -1030,14 +1035,15 @@ export async function verifyProviderCredentials(
           identity.memberId !== '..'
         ) {
           try {
-            const memberRes = await fetch(
+            const memberRes = await pinnedHttpsFetch(
               `${basePrefix}/members/${encodeURIComponent(identity.memberId)}`,
               {
                 method: 'GET',
                 headers,
                 redirect: 'manual',
                 signal: AbortSignal.timeout(10_000),
-              }
+              },
+              dnsCheck.addresses
             );
             if (memberRes.ok) {
               const memberText = await readResponseTextWithLimit(
@@ -1081,12 +1087,16 @@ export async function verifyProviderCredentials(
   // Some restricted/scoped tokens cannot read the primary identity endpoint; try fallback path
   if (primaryRes.status === 403 || primaryRes.status === 404) {
     const fallbackUrl = `${basePrefix}${preset.fallbackVerifyPath}`;
-    const fallbackRes = await fetch(fallbackUrl, {
-      method: 'GET',
-      headers,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(15_000),
-    });
+    const fallbackRes = await pinnedHttpsFetch(
+      fallbackUrl,
+      {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(15_000),
+      },
+      dnsCheck.addresses
+    );
     await fallbackRes.body?.cancel().catch(() => {});
     if (fallbackRes.ok) {
       return { tokenName: `Scoped ${providerLabel} API Key`, role: 'custom' };

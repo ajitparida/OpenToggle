@@ -4,6 +4,7 @@ import {
   formatUpstreamNonJsonError,
   isHtmlResponseBody,
   MAX_PROXY_RESPONSE_BYTES,
+  pinnedHttpsFetch,
   readResponseTextWithLimit,
   UPSTREAM_RESPONSE_TOO_LARGE_ERROR,
   validateProviderBaseUrlSync,
@@ -291,7 +292,11 @@ export async function handleProviderProxyRequest(
       }
     }
 
-    const upstreamRes = await fetch(targetUrl.toString(), fetchInit);
+    const upstreamRes = await pinnedHttpsFetch(
+      targetUrl.toString(),
+      fetchInit,
+      dnsCheck.addresses
+    );
 
     // Never follow unexpected upstream redirects from the proxy
     if (upstreamRes.status >= 300 && upstreamRes.status < 400) {

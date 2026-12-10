@@ -4,11 +4,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildDefaultServerProviderConfig,
   buildProviderAuthHeaders,
+  createPinnedLookup,
   formatUpstreamNonJsonError,
   getServerProviderPreset,
   isHtmlResponseBody,
   isPrivateOrReservedIp,
   normalizePathPrefix,
+  pinnedHttpsFetch,
   readResponseTextWithLimit,
   UPSTREAM_RESPONSE_TOO_LARGE_ERROR,
   validateProviderBaseUrlSync,
@@ -142,10 +144,71 @@ describe('api/_lib/providers', () => {
     });
   });
 
-  describe('verifyPublicProviderHost', () => {
-    it('allows hosts resolving strictly to public IPs', async () => {
-      vi.spyOn(dns, 'lookup').mockResolvedValueOnce([{ address: '1.1.1.1', family: 4 }] as never);
-      expect(await verifyPublicProviderHost('api.example.com')).toEqual({ ok: true });
+  describe('verifyPublicProviderHost & createPinnedLookup', () => {
+    it('allows hosts resolving strictly to public IPs and returns deduplicated pinned addresses', async () => {
+      vi.spyOn(dns, 'lookup').mockResolvedValueOnce([
+        { address: '1.1.1.1', family: 4 },
+        { address: '1.1.1.1', family: 4 },
+        { address: '2606:4700:4700::1111', family: 6 },
+      ] as never);
+      expect(await verifyPublicProviderHost('api.example.com')).toEqual({
+        ok: true,
+        addresses: [
+          { address: '1.1.1.1', family: 4 },
+          { address: '2606:4700:4700::1111', family: 6 },
+        ],
+      });
+    });
+
+    it('creates a pinned lookup callback supporting single, family-filtered, and all-records calls while blocking private IPs', () => {
+      expect(() => createPinnedLookup([])).toThrow(/Blocked outbound connection/);
+      expect(() => createPinnedLookup([{ address: '169.254.169.254', family: 4 }])).toThrow(
+        /Blocked outbound connection/
+      );
+
+      const lookup = createPinnedLookup([
+        { address: '93.184.216.34', family: 4 },
+        { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+      ]);
+
+      // 2-argument form
+      lookup('api.example.com', (err, addr, family) => {
+        expect(err).toBeNull();
+        expect(addr).toBe('93.184.216.34');
+        expect(family).toBe(4);
+      });
+
+      // Numeric family form (IPv6)
+      lookup('api.example.com', 6, (err, addr, family) => {
+        expect(err).toBeNull();
+        expect(addr).toBe('2606:2800:220:1:248:1893:25c8:1946');
+        expect(family).toBe(6);
+      });
+
+      // Options object with all: true (Happy Eyeballs)
+      lookup('api.example.com', { all: true }, (err, addrs) => {
+        expect(err).toBeNull();
+        expect(addrs).toEqual([
+          { address: '93.184.216.34', family: 4 },
+          { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+        ]);
+      });
+
+      // Missing family returns ENOTFOUND
+      const v4OnlyLookup = createPinnedLookup([{ address: '93.184.216.34', family: 4 }]);
+      v4OnlyLookup('api.example.com', { family: 6, all: true }, (err, addrs) => {
+        expect(err?.code).toBe('ENOTFOUND');
+        expect(addrs).toEqual([]);
+      });
+    });
+
+    it('rejects non-HTTPS URLs and unvalidated private IPs in pinnedHttpsFetch', async () => {
+      await expect(
+        pinnedHttpsFetch('http://api.example.com/v2/projects', {}, [{ address: '1.1.1.1', family: 4 }])
+      ).rejects.toThrow(/Only HTTPS/);
+      await expect(
+        pinnedHttpsFetch('https://api.example.com/v2/projects', {}, [{ address: '127.0.0.1', family: 4 }])
+      ).rejects.toThrow(/Blocked outbound connection/);
     });
 
     it('blocks hosts that are blocked hostnames, resolve to private IPs, return empty, or fail DNS', async () => {
@@ -199,7 +262,31 @@ describe('api/_lib/providers', () => {
         expect(custom.config.apiVersionHeader).toBe('X-Flags-Version');
       }
 
+      expect(validateProviderConfigInput({ providerId: 'unknown-vendor' }).ok).toBe(false);
+      expect(validateProviderConfigInput({ providerId: 123 }).ok).toBe(false);
       expect(validateProviderConfigInput({ providerId: 'rest-v2', region: 'mars' }).ok).toBe(false);
+      expect(validateProviderConfigInput({ providerId: 'rest-v2', region: 42 }).ok).toBe(false);
+      expect(validateProviderConfigInput({ providerId: 'rest-v2', apiBaseUrl: 123 }).ok).toBe(false);
+      expect(validateProviderConfigInput({ providerId: 'rest-v2', providerName: 99 }).ok).toBe(false);
+      expect(
+        validateProviderConfigInput({ providerId: 'rest-v2', authHeaderName: 'X-Evil-Header' }).ok
+      ).toBe(false);
+      expect(
+        validateProviderConfigInput({ providerId: 'rest-v2', authScheme: 'Basic' }).ok
+      ).toBe(false);
+      expect(
+        validateProviderConfigInput({ providerId: 'rest-v2', apiVersionHeader: 123 }).ok
+      ).toBe(false);
+      expect(
+        validateProviderConfigInput({ providerId: 'rest-v2', apiVersionValue: 123 }).ok
+      ).toBe(false);
+      expect(
+        validateProviderConfigInput({
+          providerId: 'flagsmith',
+          apiVersionHeader: '',
+          apiVersionValue: '2025-01',
+        }).ok
+      ).toBe(false);
       expect(
         validateProviderConfigInput({
           providerId: 'custom',

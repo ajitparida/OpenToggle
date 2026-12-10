@@ -5,16 +5,16 @@ Engineering guidelines, security invariants, and testing standards for this repo
 ## Runtime & Stack
 
 - **Frontend**: React 19 + TypeScript + Vite 8 + Tailwind CSS v4 (`@import "tailwindcss";` in `src/index.css`) + `lucide-react`.
-- **Backend**: Express 4 (`server.ts`) running on port `3000` via `tsx server.ts` in dev and serving `dist/` in production, plus a unified Vercel Serverless Function entrypoint (`api/proxy.ts`) backed by `api/_lib/{providers,sessionCrypto,healthCheck,proxyHandler}.ts`. `vercel.json` rewrites `/api/session`, `/api/health`, `/api/provider/*`, and legacy `/api/ld/*` through `api/proxy.ts` so all endpoints share one function instance.
+- **Backend**: Express 4 (`server.ts`) running on port `3000` via `tsx server.ts` in dev and `node server.ts` in production (requires **Node.js `>=22.18.0`** declared in `package.json` `engines.node` for native TypeScript support), plus a unified Vercel Serverless Function entrypoint (`api/proxy.ts`) backed by `api/_lib/{providers,sessionCrypto,healthCheck,proxyHandler}.ts`. `vercel.json` rewrites `/api/session`, `/api/health`, `/api/provider/*`, and legacy `/api/ld/*` through `api/proxy.ts` so all endpoints share one function instance.
 - **ESM Compatibility (Vercel-Critical)**: Because `package.json` declares `"type": "module"`, all relative imports inside `api/` and `server.ts` MUST keep explicit `.js` extensions (e.g. `from './_lib/sessionCrypto.js'`) so Node.js ESM on Vercel never fails with `ERR_MODULE_NOT_FOUND` (`FUNCTION_INVOCATION_FAILED`).
 - **Verification**: Always run `npm run lint` (`tsc --noEmit`), `npm run build` (`vite build`), and `npm run test:coverage` (Vitest + tiered V8 coverage thresholds) after code changes.
 
 ## Architectural Invariants
 
-1. **Multi-Provider Support & SSRF Protection (`api/_lib/providers.ts`, `src/config/providers.ts`)**
-   - Built-in presets (`rest-v2`, `flagsmith`, `unleash`, `growthbook`, `split`) and custom providers are normalized and validated on both client and server.
-   - Server-side `validateProviderBaseUrlSync` and `verifyPublicProviderHost` MUST run before every upstream fetch (health check, credential verification, and proxy request): require `https://`, reject IP literals, credentials, query/hash, non-standard ports, loopback, RFC1918 private networks, CGNAT (`100.64.0.0/10`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), ULA (`fc00::/7`), 6to4 (`2002::/16`), and IPv4-mapped private IPv6 addresses.
-   - Always pass `redirect: 'manual'` on upstream proxy `fetch` calls and reject `3xx` redirects with `502` (`unexpected_redirect`).
+1. **Multi-Provider Support & DNS-Pinned Outbound Connections (`api/_lib/providers.ts`, `src/config/providers.ts`)**
+   - Built-in presets (`rest-v2`, `flagsmith`, `unleash`, `growthbook`, `split`) and custom providers are normalized and strictly validated on both client and server; `validateProviderConfigInput` MUST explicitly reject unknown `providerId`, invalid `region`, invalid `authHeaderName`, and invalid `authScheme` rather than silently defaulting.
+   - Server-side `validateProviderBaseUrlSync` and `verifyPublicProviderHost` MUST run before every upstream call (health check, credential verification, and proxy request), and every outbound HTTPS request MUST dispatch through `pinnedHttpsFetch` with the returned `dnsCheck.addresses` so the socket connects strictly to the validated public IP(s) with TLS SNI (`servername`) and strict certificate verification (`rejectUnauthorized: true`, `agent: false`), preventing DNS rebinding.
+   - Never auto-follow redirects (`redirect: 'manual'` / `node:https`) and reject `3xx` redirects with `502` (`unexpected_redirect`).
    - Restrict auth header names and schemes strictly to server-side allowlists (`buildProviderAuthHeaders`).
 
 2. **Token Handling & Session Cryptography (Security-Critical)**
@@ -25,7 +25,7 @@ Engineering guidelines, security invariants, and testing standards for this repo
      - Embedded cross-site HTTPS iframe preview: `__Secure-ft_console_session` with `Path=/; HttpOnly; Secure; SameSite=None; Partitioned` (plus in-memory sealed header fallback `X-FT-Session` when iframes block cookies; legacy `X-LD-Session` and `ld_console_session` cookies remain accepted for smooth migration).
      - Plain HTTP localhost: `ft_console_session` with `Path=/; HttpOnly; SameSite=Lax`.
    - **Session Lifetimes**: Default duration is **1 day**; "Session only" enforces a **12-hour server cap**; all sessions enforce a **7-day sliding idle timeout** (refreshed at most every 15m) and a **30-day hard lifetime cap** from `iat`.
-   - **Multi-Tab Sync**: Use `BroadcastChannel('ft_console_session_sync')` in `WorkspaceContext.tsx` so disconnecting or expiring in one tab immediately flips sibling tabs to Sandbox. Always validate incoming `SESSION_UPDATED` peer payloads (strict HTTPS URL, finite timestamps, valid provider config) before accepting them.
+   - **Multi-Tab Sync**: Use `BroadcastChannel('ft_console_session_sync')` in `WorkspaceContext.tsx` so disconnecting or expiring in one tab immediately flips sibling tabs to Sandbox. NEVER broadcast `sealedSession` tokens over `BroadcastChannel`; sibling tabs authenticate via the shared `HttpOnly` cookie jar. Validate `event.origin`, `senderId`, provider config, and bounded timestamps (`<= 31d`) on every incoming message.
 
 3. **Proxy, CSRF, Rate-Limit & Header Hardening (`/api/provider/*`, `/api/ld/*`, `/api/session`)**
    - Browser requests to flag providers must always go through `/api/provider/*` (legacy `/api/ld/*` alias retained) — never call provider APIs directly from the browser.

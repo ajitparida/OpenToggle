@@ -4,6 +4,7 @@ import {
   buildDefaultServerProviderConfig,
   buildProviderAuthHeaders,
   getServerProviderPreset,
+  pinnedHttpsFetch,
   validateProviderBaseUrlSync,
   verifyPublicProviderHost,
   type ApiRegion,
@@ -190,12 +191,16 @@ export async function handleHealthCheckRequest(
   const startedAt = Date.now();
 
   try {
-    const upstreamRes = await fetch(targetUrl, {
-      method: 'GET',
-      headers,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
-    });
+    const upstreamRes = await pinnedHttpsFetch(
+      targetUrl,
+      {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
+      },
+      dnsCheck.addresses
+    );
 
     const latencyMs = Math.max(1, Date.now() - startedAt);
     const checkedAt = Date.now();

@@ -50,9 +50,10 @@ A React + Express + Vercel Serverless feature toggle management console supporti
 
 ### Proxy, CSRF & Transport Hardening (`/api/provider/*` & `/api/session`)
 
-- **Same-Origin & CSRF Protection**: All cookie-authenticated routes (`/api/session` and `/api/provider/*`, including `GET`) require the custom header `X-Requested-With: ft-console`, verify `Origin` (or `Referer` fallback) against the server host, and reject `Sec-Fetch-Site: cross-site` outside explicitly allowed embedded previews.
-- **SSRF & Upstream URL Validation**: Configurable provider URLs must use `https://`, resolve to public routable IPv4/IPv6 addresses (blocking loopback, RFC1918 private networks, CGNAT, link-local/cloud metadata ranges, 6to4/mapped private ranges, IP literals, and non-standard ports), and disable automatic redirects (`redirect: 'manual'`).
-- **Strict Path Allowlist & Header Pinning**: `/api/provider/*` (and backwards-compatible `/api/ld/*`) only permits allowed feature flag management API routes, rejects path traversal and encoded URL tricks, clamps query parameters (such as audit log `limit`), restricts auth headers/schemes to strict allowlists, and binds upstream host resolution strictly to the server-sealed session.
+- **Same-Origin & CSRF Protection**: All cookie-authenticated routes (`/api/session` and `/api/provider/*`, including `GET`) require the custom header `X-Requested-With: ft-console`, verify `Origin` (or `Referer` fallback) against the server host and HTTPS scheme, and reject `Sec-Fetch-Site: cross-site` outside explicitly allowed embedded previews.
+- **DNS-Pinned Outbound Connections & URL Validation**: Configurable provider URLs must use `https://`, resolve to public routable IPv4/IPv6 addresses (blocking loopback, RFC1918 private networks, CGNAT, link-local/cloud metadata ranges, 6to4/mapped private ranges, IP literals, and non-standard ports), and pin the validated IP directly onto the `node:https` socket (`pinnedHttpsFetch`) while preserving TLS hostname verification and SNI (`servername`) so DNS rebinding cannot redirect outbound traffic. Automatic redirects are disabled (`redirect: 'manual'`).
+- **Strict Provider Validation, Path Allowlist & Header Pinning**: `validateProviderConfigInput` explicitly rejects unknown provider IDs and invalid authentication headers/schemes instead of silently falling back. `/api/provider/*` (and backwards-compatible `/api/ld/*`) only permits allowed feature flag management API routes, rejects path traversal, single-dot segments, and encoded URL tricks, re-validates the post-normalization URL path, clamps query parameters (`segments <= 50`, `auditlog <= 20`), and binds upstream host resolution strictly to the server-sealed session.
+- **Zero Token Broadcast**: `BroadcastChannel` (`ft_console_session_sync`) synchronizes session metadata and disconnect events across tabs without ever broadcasting `sealedSession` tokens; sibling tabs authenticate via the shared `HttpOnly` cookie jar.
 - **Rate Limiting & Payload Caps**: Sliding-window per-IP rate limits with bounded IP map pruning protect `POST /api/session`, `PATCH /api/session`, and `/api/provider/*` (returning `429` + `Retry-After`). Request JSON bodies are capped at `2MB` (`413`) and upstream proxy responses are streamed with a strict `10MB` cap (`502`).
 - **Security Headers & Credential-Free Logs**: Responses enforce `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, `Cache-Control: no-store, private` on `/api/*`, plus production `Strict-Transport-Security`, `X-Frame-Options: DENY`, and a strict `Content-Security-Policy`. `Authorization`, `X-API-Key`, `Cookie`, and session headers are never logged; error messages are sanitized against credential patterns and non-JSON HTML upstream errors are safely formatted.
 - **Distinct Status Handling**: Only **`401 Unauthorized`** clears the session cookie and forces disconnect. **`403 Forbidden`** (insufficient permissions) and **`429 Too Many Requests`** (rate limited) preserve the active session and surface clear feedback.
@@ -83,7 +84,9 @@ See `.env.example` for all supported variables:
 4. Deploy. Active sessions encrypted under the previous key decrypt seamlessly and are automatically re-sealed with the new primary key on their next request.
 5. After the 30-day hard session cap elapses (or immediately if rotating due to suspected compromise), delete `SESSION_SECRET_PREVIOUS` and `SESSION_SECRET_PREVIOUS_KID` and redeploy.
 
-## Scripts
+## Runtime Requirements & Scripts
+
+Requires **Node.js `>= 22.18.0`** (declared in `package.json` `engines.node`) for native TypeScript execution via `npm run start` (`node server.ts`). Local development (`npm run dev`) uses `tsx`.
 
 ```bash
 npm install            # Install dependencies
@@ -93,15 +96,15 @@ npm run test           # Run full Vitest test suite once
 npm run test:watch     # Run Vitest in interactive watch mode
 npm run test:coverage  # Run tests with V8 coverage & enforced thresholds
 npm run build          # Build production client bundle into dist/
-npm run start          # Start production server on port 3000
+npm run start          # Start production server on port 3000 (Node.js >= 22.18.0)
 ```
 
 ## Automated Testing & Coverage
 
 The repository includes a full-stack automated test suite built with **Vitest**, **@vitest/coverage-v8**, and **React Testing Library** (`jsdom`), configured in `vitest.config.ts`.
 
-- **Test Suite (`tests/`)**: 16 test files covering 110+ test cases across:
-  - `tests/api/` — SSRF/DNS validation, provider presets, AES-256-GCM session crypto & key rotation, CSRF/origin checks, rate limiting, health probes, and Vercel proxy routing.
+- **Test Suite (`tests/`)**: 17 test files covering 115+ test cases across:
+  - `tests/api/` — DNS-pinned HTTPS transport & DNS-rebinding regression tests, real Express HTTP proxy integration tests, strict provider/auth validation, AES-256-GCM session crypto & key rotation, CSRF/origin checks, rate limiting, health probes, and Vercel proxy routing.
   - `tests/config/` — Client provider registry and defaults.
   - `tests/utils/` — Audit diff isolation, formatters, clipboard, flag lifecycle, keyboard shortcuts, lazy chunk retry, pinned env storage, and query cache.
   - `tests/services/` — Local sandbox engine and typed provider API client (`FlagApiClient`).

@@ -137,7 +137,6 @@ type SessionSyncMessage =
       maxExpiresAt: number | null;
       idleExpiresAt: number | null;
       callerIdentity: CallerIdentity | null;
-      sealedSession?: string;
     };
 
 const ALLOWED_BROADCAST_PROVIDER_IDS = new Set([
@@ -157,18 +156,16 @@ const ALLOWED_BROADCAST_AUTH_HEADERS = new Set([
 ]);
 const ALLOWED_BROADCAST_AUTH_SCHEMES = new Set(['raw', 'Bearer', 'Token', 'Api-Key']);
 const ALLOWED_BROADCAST_DURATIONS = new Set<SessionDurationDays>([0, 1, 7, 30]);
-
-function isEmbeddedFrame(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.self !== window.top;
-  } catch {
-    return true;
-  }
-}
+const MAX_BROADCAST_HORIZON_MS = 31 * 24 * 60 * 60 * 1000;
 
 function isValidNullableTimestamp(val: unknown): val is number | null {
-  return val === null || (typeof val === 'number' && Number.isFinite(val) && val > 0);
+  return (
+    val === null ||
+    (typeof val === 'number' &&
+      Number.isFinite(val) &&
+      val > 0 &&
+      val <= Date.now() + MAX_BROADCAST_HORIZON_MS)
+  );
 }
 
 function isValidBroadcastProvider(raw: unknown): raw is ProviderConnectionConfig {
@@ -401,8 +398,19 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     broadcastChannelRef.current = channel;
 
     channel.onmessage = (event: MessageEvent<unknown>) => {
+      if (event.origin && typeof window !== 'undefined' && event.origin !== window.location.origin) {
+        return;
+      }
       const data = event.data as Partial<SessionSyncMessage> | null;
-      if (!data || typeof data !== 'object' || typeof data.senderId !== 'string') return;
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        typeof data.senderId !== 'string' ||
+        data.senderId.length === 0 ||
+        data.senderId.length > 128
+      ) {
+        return;
+      }
       if (data.senderId === tabIdRef.current) return;
 
       if (data.type === 'DISCONNECTED') {
@@ -427,21 +435,19 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         ) {
           return;
         }
-        const safeSealedSession =
-          isEmbeddedFrame() && typeof data.sealedSession === 'string' && data.sealedSession.length <= 4096
-            ? data.sealedSession
-            : undefined;
         const nextProvider = data.provider;
         const safeIdentity = sanitizeBroadcastIdentity(data.callerIdentity);
 
+        // Never accept sealed session tokens over BroadcastChannel; sibling tabs authenticate
+        // via the browser's shared HttpOnly cookie jar.
         sessionExpiredNotifiedRef.current = false;
-        sealedSessionRef.current = safeSealedSession;
+        sealedSessionRef.current = undefined;
         queryCache.clear();
         clientRef.current.updateConfig({
           mode: 'live',
           region: nextProvider.region,
           provider: nextProvider,
-          sealedSession: safeSealedSession,
+          sealedSession: undefined,
           onRateLimit: (rl) => setRateLimit(rl),
           onSessionExpired: handleSessionExpired,
           onSessionRefreshed: handleSessionRefreshed,
@@ -880,7 +886,6 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         maxExpiresAt: sessionInfo.maxExpiresAt ?? null,
         idleExpiresAt: sessionInfo.idleExpiresAt ?? null,
         callerIdentity: resolvedIdentity,
-        sealedSession: isEmbeddedFrame() ? sessionInfo.sealedSession : undefined,
       });
 
       const durationSummary =
@@ -937,7 +942,6 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         maxExpiresAt: sessionInfo.maxExpiresAt ?? null,
         idleExpiresAt: sessionInfo.idleExpiresAt ?? null,
         callerIdentity: sessionInfo.callerIdentity ?? callerIdentity,
-        sealedSession: isEmbeddedFrame() ? sessionInfo.sealedSession : undefined,
       });
 
       pushToast({

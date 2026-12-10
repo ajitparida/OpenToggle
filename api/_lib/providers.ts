@@ -1,5 +1,12 @@
 import dns from 'node:dns/promises';
+import https from 'node:https';
 import net from 'node:net';
+import { Readable } from 'node:stream';
+
+export interface PinnedHostAddress {
+  address: string;
+  family: 4 | 6;
+}
 
 export type ApiRegion = 'us' | 'eu' | 'custom';
 export type ProviderId = 'rest-v2' | 'flagsmith' | 'unleash' | 'growthbook' | 'split' | 'custom';
@@ -420,11 +427,12 @@ export function validateProviderBaseUrlSync(
 }
 
 /**
- * Resolves DNS for a provider hostname and blocks any loopback, link-local, or private IP targets.
+ * Resolves DNS for a provider hostname, validates every returned record against private/reserved
+ * IPv4/IPv6 ranges, and returns the validated addresses for connection pinning.
  */
 export async function verifyPublicProviderHost(
   hostname: string
-): Promise<{ ok: true } | { ok: false; message: string }> {
+): Promise<{ ok: true; addresses: PinnedHostAddress[] } | { ok: false; message: string }> {
   if (isBlockedHostname(hostname)) {
     return {
       ok: false,
@@ -436,6 +444,8 @@ export async function verifyPublicProviderHost(
     if (!records.length) {
       return { ok: false, message: `Unable to resolve provider host "${hostname}".` };
     }
+    const seen = new Set<string>();
+    const addresses: PinnedHostAddress[] = [];
     for (const rec of records) {
       if (isPrivateOrReservedIp(rec.address)) {
         return {
@@ -443,11 +453,217 @@ export async function verifyPublicProviderHost(
           message: 'Provider host resolves to a private or reserved network address and was blocked.',
         };
       }
+      const detectedFamily = net.isIP(rec.address);
+      const family: 4 | 6 = rec.family === 6 || detectedFamily === 6 ? 6 : 4;
+      if (!seen.has(rec.address)) {
+        seen.add(rec.address);
+        addresses.push({ address: rec.address, family });
+      }
     }
-    return { ok: true };
+    if (!addresses.length) {
+      return { ok: false, message: `Unable to resolve provider host "${hostname}".` };
+    }
+    return { ok: true, addresses };
   } catch {
     return { ok: false, message: `Unable to resolve provider host "${hostname}".` };
   }
+}
+
+type PinnedLookupCallback = (
+  err: NodeJS.ErrnoException | null,
+  address: string | PinnedHostAddress[],
+  family?: number
+) => void;
+
+/**
+ * Builds a Node.js `net.connect` lookup callback strictly pinned to pre-validated public IPs.
+ * Prevents DNS rebinding by ensuring outbound sockets never perform a second DNS lookup.
+ */
+export function createPinnedLookup(addresses: PinnedHostAddress[]) {
+  if (!addresses.length || addresses.some((a) => isPrivateOrReservedIp(a.address))) {
+    throw new Error('Blocked outbound connection: unvalidated or private target IP address.');
+  }
+  const frozen: PinnedHostAddress[] = addresses.map((a) => ({
+    address: a.address,
+    family: a.family === 6 ? 6 : 4,
+  }));
+
+  return function pinnedLookup(
+    _hostname: string,
+    options: number | { family?: number; all?: boolean } | PinnedLookupCallback,
+    callback?: PinnedLookupCallback
+  ) {
+    let cb: PinnedLookupCallback | undefined = callback;
+    let requestedFamily: 4 | 6 | undefined;
+    let wantAll = false;
+
+    if (typeof options === 'function') {
+      cb = options;
+    } else if (typeof options === 'number') {
+      requestedFamily = options === 4 || options === 6 ? options : undefined;
+    } else if (options && typeof options === 'object') {
+      requestedFamily = options.family === 4 || options.family === 6 ? options.family : undefined;
+      wantAll = Boolean(options.all);
+    }
+
+    if (!cb) return;
+
+    const matching = requestedFamily
+      ? frozen.filter((a) => a.family === requestedFamily)
+      : frozen;
+
+    if (!matching.length) {
+      const err = new Error(
+        'No pinned public IP address matches the requested address family.'
+      ) as NodeJS.ErrnoException;
+      err.code = 'ENOTFOUND';
+      cb(err, wantAll ? [] : '', 0);
+      return;
+    }
+
+    if (wantAll) {
+      cb(
+        null,
+        matching.map((a) => ({ address: a.address, family: a.family }))
+      );
+    } else {
+      cb(null, matching[0].address, matching[0].family);
+    }
+  };
+}
+
+function normalizeOutboundHeaders(rawHeaders: RequestInit['headers']): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!rawHeaders) return out;
+  if (rawHeaders instanceof Headers) {
+    rawHeaders.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(rawHeaders)) {
+    for (const [key, value] of rawHeaders) {
+      out[key] = value;
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (value !== undefined) {
+      out[key] = String(value);
+    }
+  }
+  return out;
+}
+
+/**
+ * Performs an HTTPS outbound request pinned directly to pre-validated public IP addresses while
+ * preserving strict TLS hostname verification, SNI (`servername`), and manual redirect handling.
+ */
+export async function pinnedHttpsFetch(
+  urlInput: string,
+  init: RequestInit,
+  pinnedAddresses: PinnedHostAddress[]
+): Promise<Response> {
+  const parsed = new URL(urlInput);
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Only HTTPS outbound provider requests are permitted.');
+  }
+
+  // Unconditionally validate and freeze pinned public IPs before any transport dispatch
+  const pinnedLookup = createPinnedLookup(pinnedAddresses);
+
+  // Respect explicit Vitest globalThis.fetch spies in unit tests while always using real
+  // DNS-pinned node:https sockets in production, dev, and real-socket integration tests.
+  if (
+    process.env.VITEST === 'true' &&
+    typeof (globalThis.fetch as unknown as { mock?: unknown }).mock === 'object'
+  ) {
+    return globalThis.fetch(urlInput, {
+      ...init,
+      redirect: 'manual',
+    });
+  }
+
+  const method = (init.method || 'GET').toUpperCase();
+  const headers = normalizeOutboundHeaders(init.headers);
+  const port = parsed.port ? Number(parsed.port) : 443;
+  const pathWithSearch = `${parsed.pathname}${parsed.search}`;
+
+  return new Promise<Response>((resolve, reject) => {
+    let settled = false;
+    const settleReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const req = https.request(
+      {
+        protocol: 'https:',
+        hostname: parsed.hostname,
+        port,
+        path: pathWithSearch,
+        method,
+        headers,
+        servername: parsed.hostname,
+        rejectUnauthorized: true,
+        agent: false,
+        lookup: pinnedLookup as unknown as https.RequestOptions['lookup'],
+        signal: init.signal ?? undefined,
+      },
+      (res) => {
+        if (settled) {
+          res.destroy();
+          return;
+        }
+        settled = true;
+
+        const status = res.statusCode ?? 502;
+        const responseHeaders = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (value === undefined) continue;
+          if (Array.isArray(value)) {
+            for (const item of value) {
+              responseHeaders.append(key, item);
+            }
+          } else {
+            responseHeaders.set(key, value);
+          }
+        }
+
+        if (status === 204 || status === 205 || status === 304) {
+          res.resume();
+          resolve(new Response(null, { status, headers: responseHeaders }));
+          return;
+        }
+
+        const webStream = Readable.toWeb(res) as unknown as ReadableStream<Uint8Array>;
+        resolve(new Response(webStream, { status, headers: responseHeaders }));
+      }
+    );
+
+    req.on('error', (err) => {
+      if (init.signal?.aborted && init.signal.reason) {
+        settleReject(init.signal.reason);
+      } else {
+        settleReject(err);
+      }
+    });
+
+    if (init.body !== undefined && init.body !== null) {
+      if (typeof init.body === 'string' || Buffer.isBuffer(init.body)) {
+        req.write(init.body);
+      } else if (init.body instanceof Uint8Array) {
+        req.write(Buffer.from(init.body));
+      } else {
+        req.destroy();
+        settleReject(new Error('Unsupported outbound request body type.'));
+        return;
+      }
+    }
+
+    req.end();
+  });
 }
 
 export function normalizePathPrefix(
@@ -490,31 +706,45 @@ export function validateProviderConfigInput(raw: {
   apiVersionHeader?: unknown;
   apiVersionValue?: unknown;
 }): { ok: true; config: ServerProviderConfig } | { ok: false; message: string } {
-  const normalizedRawId =
-    typeof raw.providerId === 'string' ? raw.providerId.trim().toLowerCase() : '';
-  const rawProviderId: ProviderId =
-    normalizedRawId === 'launchdarkly'
-      ? DEFAULT_PROVIDER_ID
-      : ALLOWED_PROVIDER_IDS.has(normalizedRawId as ProviderId)
-        ? (normalizedRawId as ProviderId)
-        : DEFAULT_PROVIDER_ID;
+  let rawProviderId: ProviderId;
+  if (raw.providerId === undefined || raw.providerId === null || raw.providerId === '') {
+    rawProviderId = DEFAULT_PROVIDER_ID;
+  } else if (typeof raw.providerId !== 'string') {
+    return { ok: false, message: 'Provider ID must be a string.' };
+  } else {
+    const normalizedRawId = raw.providerId.trim().toLowerCase();
+    if (normalizedRawId === 'launchdarkly') {
+      rawProviderId = DEFAULT_PROVIDER_ID;
+    } else if (ALLOWED_PROVIDER_IDS.has(normalizedRawId as ProviderId)) {
+      rawProviderId = normalizedRawId as ProviderId;
+    } else {
+      return {
+        ok: false,
+        message: `Unsupported provider ID "${raw.providerId.trim().slice(0, 40)}".`,
+      };
+    }
+  }
 
   const preset = getServerProviderPreset(rawProviderId);
 
-  const rawRegion = typeof raw.region === 'string' ? raw.region.toLowerCase().trim() : 'us';
-  let region: ApiRegion;
-  if (preset.supportsRegions) {
-    if (rawRegion === 'us' || rawRegion === 'eu' || rawRegion === 'custom') {
-      region = rawRegion;
-    } else {
+  let rawRegion = 'us';
+  if (raw.region !== undefined && raw.region !== null && raw.region !== '') {
+    if (typeof raw.region !== 'string') {
       return { ok: false, message: 'Region must be "us", "eu", or "custom".' };
     }
-  } else {
-    region = 'custom';
+    rawRegion = raw.region.toLowerCase().trim();
+    if (rawRegion !== 'us' && rawRegion !== 'eu' && rawRegion !== 'custom') {
+      return { ok: false, message: 'Region must be "us", "eu", or "custom".' };
+    }
   }
 
+  const region: ApiRegion = preset.supportsRegions ? (rawRegion as ApiRegion) : 'custom';
+
   let candidateBaseUrl: string;
-  if (typeof raw.apiBaseUrl === 'string' && raw.apiBaseUrl.trim().length > 0) {
+  if (raw.apiBaseUrl !== undefined && raw.apiBaseUrl !== null && raw.apiBaseUrl !== '') {
+    if (typeof raw.apiBaseUrl !== 'string') {
+      return { ok: false, message: 'Provider API Base URL must be a string.' };
+    }
     candidateBaseUrl = raw.apiBaseUrl.trim();
   } else if (preset.supportsRegions && region === 'eu' && preset.euBaseUrl) {
     candidateBaseUrl = preset.euBaseUrl;
@@ -532,37 +762,76 @@ export function validateProviderConfigInput(raw: {
     return prefixCheck;
   }
 
-  const authHeaderName: AuthHeaderName =
-    typeof raw.authHeaderName === 'string' &&
-    ALLOWED_AUTH_HEADERS.has(raw.authHeaderName as AuthHeaderName)
-      ? (raw.authHeaderName as AuthHeaderName)
-      : preset.defaultAuthHeaderName;
+  let authHeaderName: AuthHeaderName;
+  if (
+    raw.authHeaderName === undefined ||
+    raw.authHeaderName === null ||
+    raw.authHeaderName === ''
+  ) {
+    authHeaderName = preset.defaultAuthHeaderName;
+  } else if (
+    typeof raw.authHeaderName !== 'string' ||
+    !ALLOWED_AUTH_HEADERS.has(raw.authHeaderName as AuthHeaderName)
+  ) {
+    return {
+      ok: false,
+      message: 'Authentication header must be Authorization, X-API-Key, Api-Key, or X-Auth-Token.',
+    };
+  } else {
+    authHeaderName = raw.authHeaderName as AuthHeaderName;
+  }
 
-  const authScheme: AuthScheme =
-    typeof raw.authScheme === 'string' && ALLOWED_AUTH_SCHEMES.has(raw.authScheme as AuthScheme)
-      ? (raw.authScheme as AuthScheme)
-      : preset.defaultAuthScheme;
+  let authScheme: AuthScheme;
+  if (raw.authScheme === undefined || raw.authScheme === null || raw.authScheme === '') {
+    authScheme = preset.defaultAuthScheme;
+  } else if (
+    typeof raw.authScheme !== 'string' ||
+    !ALLOWED_AUTH_SCHEMES.has(raw.authScheme as AuthScheme)
+  ) {
+    return {
+      ok: false,
+      message: 'Authentication scheme must be raw, Bearer, Token, or Api-Key.',
+    };
+  } else {
+    authScheme = raw.authScheme as AuthScheme;
+  }
 
   let apiVersionHeader: string | undefined;
   let apiVersionValue: string | undefined;
 
+  if (
+    raw.apiVersionHeader !== undefined &&
+    raw.apiVersionHeader !== null &&
+    typeof raw.apiVersionHeader !== 'string'
+  ) {
+    return { ok: false, message: 'API version header name must be a string.' };
+  }
+  if (
+    raw.apiVersionValue !== undefined &&
+    raw.apiVersionValue !== null &&
+    typeof raw.apiVersionValue !== 'string'
+  ) {
+    return { ok: false, message: 'API version header value must be a string.' };
+  }
+
   const rawVerHeader =
     raw.apiVersionHeader === undefined
       ? preset.defaultApiVersionHeader
-      : typeof raw.apiVersionHeader === 'string'
-        ? raw.apiVersionHeader.trim()
-        : '';
+      : (raw.apiVersionHeader || '').trim();
   const rawVerValue =
     raw.apiVersionValue === undefined
       ? preset.defaultApiVersionValue
-      : typeof raw.apiVersionValue === 'string'
-        ? raw.apiVersionValue.trim()
-        : '';
+      : (raw.apiVersionValue || '').trim();
+
+  if (!rawVerHeader && raw.apiVersionValue && rawVerValue) {
+    return { ok: false, message: 'API version header value requires a valid header name.' };
+  }
 
   if (rawVerHeader) {
     if (
       !/^[A-Za-z0-9-]{2,40}$/.test(rawVerHeader) ||
-      FORBIDDEN_VERSION_HEADERS.has(rawVerHeader.toLowerCase())
+      FORBIDDEN_VERSION_HEADERS.has(rawVerHeader.toLowerCase()) ||
+      rawVerHeader.toLowerCase() === authHeaderName.toLowerCase()
     ) {
       return { ok: false, message: 'API version header name is not allowed.' };
     }
@@ -573,6 +842,14 @@ export function validateProviderConfigInput(raw: {
       apiVersionHeader = rawVerHeader;
       apiVersionValue = rawVerValue;
     }
+  }
+
+  if (
+    raw.providerName !== undefined &&
+    raw.providerName !== null &&
+    typeof raw.providerName !== 'string'
+  ) {
+    return { ok: false, message: 'Provider name must be a string.' };
   }
 
   const customName =

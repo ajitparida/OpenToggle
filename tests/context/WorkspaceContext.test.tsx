@@ -340,7 +340,47 @@ describe('WorkspaceContext', () => {
     });
     expect(screen.getByTestId('mode').textContent).toBe('sandbox');
 
-    // Valid BroadcastChannel SESSION_UPDATED switches to live
+    // Cross-origin BroadcastChannel event is ignored
+    const crossOriginPeer = new MockBroadcastChannel('ft_console_session_sync');
+    act(() => {
+      for (const inst of MockBroadcastChannel.instances) {
+        if (inst !== crossOriginPeer && inst.onmessage) {
+          inst.onmessage({
+            origin: 'https://evil.example',
+            data: {
+              type: 'SESSION_UPDATED',
+              senderId: 'other-tab',
+              region: 'eu',
+              provider: euProvider,
+              rememberDays: 7,
+              expiresAt: Date.now() + 86400_000,
+              maxExpiresAt: Date.now() + 86400_000,
+              idleExpiresAt: Date.now() + 86400_000,
+              callerIdentity: { email: 'spoof@evil.example' },
+            },
+          } as MessageEvent);
+        }
+      }
+    });
+    expect(screen.getByTestId('mode').textContent).toBe('sandbox');
+
+    // Out-of-bounds expiry timestamp (>31d) is ignored
+    act(() => {
+      peerChannel.postMessage({
+        type: 'SESSION_UPDATED',
+        senderId: 'other-tab',
+        region: 'eu',
+        provider: euProvider,
+        rememberDays: 7,
+        expiresAt: Date.now() + 60 * 86400_000,
+        maxExpiresAt: Date.now() + 60 * 86400_000,
+        idleExpiresAt: Date.now() + 86400_000,
+        callerIdentity: { email: 'farfuture@acme.eu' },
+      });
+    });
+    expect(screen.getByTestId('mode').textContent).toBe('sandbox');
+
+    // Valid BroadcastChannel SESSION_UPDATED switches to live without accepting sealedSession tokens
     act(() => {
       peerChannel.postMessage({
         type: 'SESSION_UPDATED',
@@ -352,6 +392,7 @@ describe('WorkspaceContext', () => {
         maxExpiresAt: Date.now() + 86400_000,
         idleExpiresAt: Date.now() + 86400_000,
         callerIdentity: { email: 'peer@acme.eu' },
+        sealedSession: 'v3.k1.9999999999999.forged.tag.cipher',
       });
     });
     await waitFor(() => {
