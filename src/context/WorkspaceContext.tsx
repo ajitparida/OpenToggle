@@ -158,6 +158,15 @@ const ALLOWED_BROADCAST_AUTH_SCHEMES = new Set(['raw', 'Bearer', 'Token', 'Api-K
 const ALLOWED_BROADCAST_DURATIONS = new Set<SessionDurationDays>([0, 1, 7, 30]);
 const MAX_BROADCAST_HORIZON_MS = 31 * 24 * 60 * 60 * 1000;
 
+function isEmbeddedFrame(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
 function isValidNullableTimestamp(val: unknown): val is number | null {
   return (
     val === null ||
@@ -438,8 +447,50 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         const nextProvider = data.provider;
         const safeIdentity = sanitizeBroadcastIdentity(data.callerIdentity);
 
-        // Never accept sealed session tokens over BroadcastChannel; sibling tabs authenticate
-        // via the browser's shared HttpOnly cookie jar.
+        // In embedded iframes where third-party cookies may be blocked, never rely on
+        // BroadcastChannel tokens; instead verify whether the partitioned cookie is active
+        // via GET /api/session so this tab receives a server-verified session directly.
+        if (isEmbeddedFrame()) {
+          void clientRef.current
+            .getSession()
+            .then((info) => {
+              if (!info.connected) return;
+              const verifiedProvider = info.provider || nextProvider;
+              sessionExpiredNotifiedRef.current = false;
+              sealedSessionRef.current = info.sealedSession;
+              queryCache.clear();
+              clientRef.current.updateConfig({
+                mode: 'live',
+                region: verifiedProvider.region,
+                provider: verifiedProvider,
+                sealedSession: info.sealedSession,
+                onRateLimit: (rl) => setRateLimit(rl),
+                onSessionExpired: handleSessionExpired,
+                onSessionRefreshed: handleSessionRefreshed,
+                onApiLatency: recordApiLatency,
+              });
+              setRecentApiLatencies([]);
+              setProviderConfig(verifiedProvider);
+              setRegion(verifiedProvider.region);
+              setMode('live');
+              setSessionExpiresAt(info.expiresAt ?? data.expiresAt ?? null);
+              setSessionMaxExpiresAt(info.maxExpiresAt ?? data.maxExpiresAt ?? null);
+              setSessionIdleExpiresAt(info.idleExpiresAt ?? data.idleExpiresAt ?? null);
+              setSessionRememberDays(
+                info.rememberDays ?? (data.rememberDays as SessionDurationDays)
+              );
+              if (info.callerIdentity || safeIdentity) {
+                setCallerIdentity(info.callerIdentity ?? safeIdentity);
+              }
+              setSessionVersion((v) => v + 1);
+            })
+            .catch(() => {
+              // Keep sibling embedded tab safely in its current state if cookies are blocked
+            });
+          return;
+        }
+
+        // Top-level browser tabs share the HttpOnly cookie jar automatically.
         sessionExpiredNotifiedRef.current = false;
         sealedSessionRef.current = undefined;
         queryCache.clear();

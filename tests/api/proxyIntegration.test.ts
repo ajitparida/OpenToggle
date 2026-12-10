@@ -1,11 +1,16 @@
 // @vitest-environment node
+import { execFileSync } from 'node:child_process';
 import dns from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import type { TLSSocket } from 'node:tls';
 import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleHealthCheckRequest } from '../../api/_lib/healthCheck';
@@ -424,6 +429,186 @@ describe('Real provider proxy integration & DNS-rebinding prevention', () => {
       expect((await r404.json()).code).toBe('not_found');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('performs a real TLS handshake against a local HTTPS server verifying SNI, certificate hostname enforcement, DNS pinning, and redirect blocking', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-tls-test-'));
+    const keyPath = path.join(tmpDir, 'server.key');
+    const certPath = path.join(tmpDir, 'server.crt');
+
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'rsa:2048',
+        '-keyout',
+        keyPath,
+        '-out',
+        certPath,
+        '-days',
+        '1',
+        '-nodes',
+        '-subj',
+        '/CN=api.pinned-test.example',
+        '-addext',
+        'subjectAltName=DNS:api.pinned-test.example',
+      ],
+      { stdio: 'pipe' }
+    );
+
+    const keyPem = fs.readFileSync(keyPath, 'utf8');
+    const certPem = fs.readFileSync(certPath, 'utf8');
+
+    const observedSnis: Array<string | false | null | undefined> = [];
+    const observedHosts: Array<string | undefined> = [];
+    const tlsServer = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
+      const tlsSocket = req.socket as TLSSocket;
+      observedSnis.push(tlsSocket.servername);
+      observedHosts.push(req.headers.host);
+      if (req.url === '/api/v2/flags/p1') {
+        res.writeHead(302, { Location: 'https://evil.example/redirected' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, sni: tlsSocket.servername, path: req.url }));
+    });
+
+    await new Promise<void>((resolve) => {
+      tlsServer.listen(0, '127.0.0.1', () => resolve());
+    });
+
+    try {
+      const { port: tlsPort } = tlsServer.address() as AddressInfo;
+      const originalHttpsRequest = https.request.bind(https);
+      const observedPinnedIps: string[] = [];
+
+      // Intercept node:https solely to verify the pinned lookup output and route the real TLS
+      // handshake to our ephemeral local HTTPS server while trusting its self-signed CA.
+      // Hostname verification (rejectUnauthorized: true) and SNI run natively via Node TLS.
+      vi.spyOn(https, 'request').mockImplementation(((
+        options: https.RequestOptions,
+        callback?: (res: http.IncomingMessage) => void
+      ) => {
+        expect(options.rejectUnauthorized).toBe(true);
+        expect(options.agent).toBe(false);
+        const customLookup = options.lookup as unknown as (
+          host: string,
+          opts: { all?: boolean },
+          cb: (err: Error | null, addrs: PinnedHostAddress[]) => void
+        ) => void;
+        expect(typeof customLookup).toBe('function');
+        customLookup(String(options.hostname), { all: true }, (err, addrs) => {
+          expect(err).toBeNull();
+          for (const entry of addrs) {
+            observedPinnedIps.push(entry.address);
+          }
+        });
+
+        const localLookup = ((
+          _host: string,
+          opts: { all?: boolean } | ((err: NodeJS.ErrnoException | null, addr: string, family: number) => void),
+          cb?: (err: NodeJS.ErrnoException | null, addr: string | PinnedHostAddress[], family?: number) => void
+        ) => {
+          if (typeof opts === 'function') {
+            opts(null, '127.0.0.1', 4);
+            return;
+          }
+          if (opts?.all) {
+            cb?.(null, [{ address: '127.0.0.1', family: 4 }]);
+            return;
+          }
+          cb?.(null, '127.0.0.1', 4);
+        }) as unknown as https.RequestOptions['lookup'];
+
+        return originalHttpsRequest(
+          {
+            ...options,
+            port: tlsPort,
+            ca: certPem,
+            lookup: localLookup,
+          },
+          callback
+        );
+      }) as unknown as typeof https.request);
+
+      // 1. Real TLS request through handleProviderProxyRequest with DNS-rebinding simulation
+      const lookupSpy = vi
+        .spyOn(dns, 'lookup')
+        .mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }] as never)
+        .mockResolvedValue([{ address: '169.254.169.254', family: 4 }] as never);
+
+      const customProvider = {
+        ...buildDefaultServerProviderConfig('custom', 'custom'),
+        apiBaseUrl: 'https://api.pinned-test.example',
+        apiPathPrefix: '/api/v2',
+      };
+      const cookie = `${DEV_SESSION_COOKIE_NAME}=${sealSession(
+        createSessionPayload('api-tls-secret-123456', customProvider, 7)
+      )}`;
+
+      const invokeProxy = async (urlPath: string) => {
+        const resHeaders: Record<string, string | string[]> = {};
+        let resBody = '';
+        const res = {
+          statusCode: 200,
+          setHeader(k: string, v: string | string[]) {
+            resHeaders[k.toLowerCase()] = v;
+          },
+          end(chunk?: string) {
+            resBody = chunk ?? '';
+          },
+        } as unknown as ServerResponse;
+
+        await handleProviderProxyRequest(
+          {
+            method: 'GET',
+            url: urlPath,
+            headers: {
+              host: 'localhost:3000',
+              origin: 'http://localhost:3000',
+              [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+              cookie,
+            },
+            socket: { remoteAddress: '198.51.100.77' },
+          } as unknown as IncomingMessage,
+          res
+        );
+        return { statusCode: res.statusCode, headers: resHeaders, body: resBody };
+      };
+
+      const okReply = await invokeProxy('/api/provider/projects');
+      expect(okReply.statusCode).toBe(200);
+      expect(JSON.parse(okReply.body)).toEqual({
+        ok: true,
+        sni: 'api.pinned-test.example',
+        path: '/api/v2/projects',
+      });
+      expect(lookupSpy).toHaveBeenCalledTimes(1);
+      expect(observedPinnedIps).toEqual(['93.184.216.34']);
+      expect(observedSnis).toContain('api.pinned-test.example');
+      expect(observedHosts[0]).toContain('api.pinned-test.example');
+
+      // 2. Real TLS redirect is never followed and yields 502 unexpected_redirect
+      lookupSpy.mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }] as never);
+      const redirectReply = await invokeProxy('/api/provider/flags/p1');
+      expect(redirectReply.statusCode).toBe(502);
+      expect(JSON.parse(redirectReply.body).code).toBe('unexpected_redirect');
+
+      // 3. Mismatched hostname fails real Node TLS certificate identity verification
+      await expect(
+        pinnedHttpsFetch(
+          'https://wrong-host.example/api/v2/projects',
+          { method: 'GET' },
+          [{ address: '93.184.216.34', family: 4 }]
+        )
+      ).rejects.toMatchObject({ code: 'ERR_TLS_CERT_ALTNAME_INVALID' });
+    } finally {
+      await new Promise<void>((resolve) => tlsServer.close(() => resolve()));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

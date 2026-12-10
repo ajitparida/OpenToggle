@@ -72,7 +72,7 @@ describe('api/_lib/providers', () => {
       expect(isPrivateOrReservedIp('8.8.8.8')).toBe(false);
     });
 
-    it('blocks canonical IPv6 private, mapped, NAT64, 6to4, Teredo, ULA, link-local, multicast, and zone-scoped addresses', () => {
+    it('enforces IPv6 global-unicast allowlist (2000::/3) and blocks non-global, ORCHID, documentation, mapped, NAT64, 6to4, Teredo, ULA, link-local, multicast, and zone-scoped addresses', () => {
       const blockedV6 = [
         '::',
         '::1',
@@ -87,8 +87,16 @@ describe('api/_lib/providers', () => {
         '100::1',
         '2001::1',
         '2001:2::1',
+        '2001:10::1',
+        '2001:20::1',
+        '2001:1ff::1',
         '2001:db8::1',
         '2002:a9fe:a9fe::1',
+        '3fff::1',
+        '3fff:fff::1',
+        '4000::1',
+        '6000::1',
+        '8000::1',
         'fc00::1',
         'fd12:3456::1',
         'fe80::1',
@@ -99,9 +107,18 @@ describe('api/_lib/providers', () => {
       for (const ip of blockedV6) {
         expect(isPrivateOrReservedIp(ip), `expected ${ip} blocked`).toBe(true);
       }
-      // Public IPv6 and public IPv4-mapped IPv6
-      expect(isPrivateOrReservedIp('2606:4700:4700::1111')).toBe(false);
-      expect(isPrivateOrReservedIp('::ffff:1.1.1.1')).toBe(false);
+
+      const allowedV6 = [
+        '2001:200::1',
+        '2001:4860:4860::8888',
+        '2606:4700:4700::1111',
+        '2a04:4e42::1',
+        '3fff:1000::1',
+        '::ffff:1.1.1.1',
+      ];
+      for (const ip of allowedV6) {
+        expect(isPrivateOrReservedIp(ip), `expected ${ip} allowed`).toBe(false);
+      }
     });
   });
 

@@ -559,4 +559,102 @@ describe('WorkspaceContext', () => {
       expect(screen.getByTestId('err').textContent).toContain('Expired');
     });
   });
+
+  it('verifies embedded-iframe sibling tabs via /api/session on BroadcastChannel SESSION_UPDATED before switching to live', async () => {
+    const euProvider = buildDefaultProviderConfig('rest-v2', 'eu');
+    let serverSessionConnected = false;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/session')) {
+        if (!serverSessionConnected) {
+          return makeJsonResponse({ connected: false, persistentSecretConfigured: true });
+        }
+        return makeJsonResponse({
+          connected: true,
+          region: 'eu',
+          provider: euProvider,
+          rememberDays: 7,
+          expiresAt: Date.now() + 86400_000,
+          maxExpiresAt: Date.now() + 86400_000,
+          idleExpiresAt: Date.now() + 3600_000,
+          persistentSecretConfigured: true,
+          sealedSession: 'v3.k1.9999999999999.iv.tag.cipher',
+          callerIdentity: { email: 'iframe-peer@acme.eu' },
+        });
+      }
+      if (url.includes('/api/provider/projects')) {
+        return makeJsonResponse({
+          items: [
+            {
+              _id: 'p1',
+              key: 'iframe-proj',
+              name: 'Iframe Project',
+              tags: [],
+              environments: {
+                items: [{ _id: 'e1', key: 'prod', name: 'Prod', color: '00A47C', apiKey: 'k', mobileKey: 'm' }],
+              },
+            },
+          ],
+        });
+      }
+      return makeJsonResponse({ ok: true, status: 'operational' });
+    });
+
+    const originalTopDescriptor = Object.getOwnPropertyDescriptor(window, 'top');
+    Object.defineProperty(window, 'top', {
+      configurable: true,
+      value: {},
+    });
+
+    const peerChannel = new MockBroadcastChannel('ft_console_session_sync');
+    try {
+      render(
+        <WorkspaceProvider>
+          <WorkspaceHarness />
+        </WorkspaceProvider>
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('mode').textContent).toBe('sandbox');
+      });
+
+      const broadcastPayload = {
+        type: 'SESSION_UPDATED',
+        senderId: 'other-iframe-tab',
+        region: 'eu',
+        provider: euProvider,
+        rememberDays: 7,
+        expiresAt: Date.now() + 86400_000,
+        maxExpiresAt: Date.now() + 86400_000,
+        idleExpiresAt: Date.now() + 3600_000,
+        callerIdentity: { email: 'iframe-peer@acme.eu' },
+      };
+
+      // 1. When third-party cookies are blocked in an embedded iframe, GET /api/session returns
+      // connected: false and the sibling tab remains safely in Sandbox Mode.
+      await act(async () => {
+        peerChannel.postMessage(broadcastPayload);
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('mode').textContent).toBe('sandbox');
+      });
+
+      // 2. When partitioned cookies are available, GET /api/session returns connected: true and
+      // the sibling tab transitions cleanly to Live Mode with the server-verified session.
+      serverSessionConnected = true;
+      await act(async () => {
+        peerChannel.postMessage(broadcastPayload);
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('mode').textContent).toBe('live');
+        expect(screen.getByTestId('email').textContent).toBe('iframe-peer@acme.eu');
+      });
+    } finally {
+      peerChannel.close();
+      if (originalTopDescriptor) {
+        Object.defineProperty(window, 'top', originalTopDescriptor);
+      }
+    }
+  });
 });

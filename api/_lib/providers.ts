@@ -309,44 +309,33 @@ function isPrivateOrReservedIpv6(ip: string): boolean {
   const val = parseIpv6ToBigInt(ip);
   if (val === null) return true; // Fail closed on unparseable or zone-scoped IPv6
 
-  // ::/128 unspecified & ::1/128 loopback
-  if (val === 0n || val === 1n) return true;
-
-  // ::ffff:0:0/96 IPv4-mapped IPv6 (covers both ::ffff:169.254.169.254 and ::ffff:a9fe:a9fe)
+  // ::ffff:0:0/96 IPv4-mapped IPv6 — allow only if embedded IPv4 is globally routable
   if (val >> 32n === 0xffffn) {
     return isPrivateOrReservedIpv4(ipv4FromLow32Bits(val));
   }
 
-  // ::/96 deprecated IPv4-compatible IPv6
-  if (val >> 32n === 0n) return true;
+  // Strict allowlist: only IPv6 Global Unicast (2000::/3, i.e., 2000:: through 3fff:ffff:...).
+  // Automatically rejects ::/128, ::1/128, ::/96, ::ffff:0:0:0/96 (SIIT), 64:ff9b::/96 &
+  // 64:ff9b:1::/48 (NAT64), 100::/64 (discard), 4000::/2, 8000::/1, fc00::/7 (ULA),
+  // fe80::/10 (link-local), fec0::/10 (site-local), ff00::/8 (multicast), and any
+  // unallocated/future ranges outside 2000::/3.
+  if (val >> 125n !== 1n) {
+    return true;
+  }
 
-  // ::ffff:0:0:0/96 IPv4-translated (SIIT)
-  if (val >> 32n === 0xffff0000n) return true;
+  // IANA IPv6 Special-Purpose Registry exclusions inside 2000::/3:
+  // - 2001::/23 IETF Protocol Assignments (Teredo 2001::/32, Benchmarking 2001:2::/48,
+  //   ORCHID 2001:10::/28, ORCHIDv2 2001:20::/28, and related reserved protocol blocks)
+  if (val >> 105n === 0x100080n) return true;
 
-  // 64:ff9b::/96 well-known NAT64 & 64:ff9b:1::/48 local-use NAT64
-  if (val >> 32n === 0x0064ff9b0000000000000000n) return true;
-  if (val >> 80n === 0x0064ff9b0001n) return true;
+  // - 2001:db8::/32 Documentation (RFC 3849)
+  if (val >> 96n === 0x20010db8n) return true;
 
-  // 100::/64 discard-only prefix
-  if (val >> 64n === 0x0100000000000000n) return true;
-
-  // 2001::/32 Teredo, 2001:2::/48 benchmarking, 2001:db8::/32 documentation
-  const top32 = val >> 96n;
-  if (top32 === 0x20010000n || top32 === 0x20010db8n) return true;
-  if (val >> 80n === 0x200100020000n) return true;
-
-  // 2002::/16 6to4 (can embed arbitrary private IPv4 targets)
+  // - 2002::/16 6to4 (RFC 3056, embeds arbitrary IPv4 targets)
   if (val >> 112n === 0x2002n) return true;
 
-  // fc00::/7 unique local addresses (fc00:: - fdff::)
-  if (val >> 121n === 0x7en) return true;
-
-  // fe80::/10 link-local & fec0::/10 deprecated site-local
-  const top10 = val >> 118n;
-  if (top10 === 0x3fan || top10 === 0x3fbn) return true;
-
-  // ff00::/8 multicast
-  if (val >> 120n === 0xffn) return true;
+  // - 3fff::/20 Documentation (RFC 9637)
+  if (val >> 108n === 0x3fff0n) return true;
 
   return false;
 }
