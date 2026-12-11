@@ -287,6 +287,10 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
   // Holds only the opaque server-encrypted AES-256-GCM blob in memory as iframe fallback (never raw API key, never persisted in storage)
   const sealedSessionRef = useRef<string | undefined>(undefined);
+  // Monotonic generation counter invalidating stale async session verifications after disconnects or newer updates
+  const sessionSyncEpochRef = useRef<number>(0);
+  const modeRef = useRef<WorkspaceMode>(mode);
+  modeRef.current = mode;
   const healthAbortRef = useRef<AbortController | null>(null);
   const lastHealthCheckedRef = useRef<number>(0);
 
@@ -316,6 +320,8 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
 
   const resetToSandboxLocal = useCallback(() => {
     const defaultProvider = buildDefaultProviderConfig('rest-v2', 'us');
+    sessionSyncEpochRef.current += 1;
+    modeRef.current = 'sandbox';
     sealedSessionRef.current = undefined;
     queryCache.clear();
     clientRef.current.updateConfig({
@@ -451,13 +457,24 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         // BroadcastChannel tokens; instead verify whether the partitioned cookie is active
         // via GET /api/session so this tab receives a server-verified session directly.
         if (isEmbeddedFrame()) {
+          const syncEpoch = ++sessionSyncEpochRef.current;
           void clientRef.current
             .getSession()
             .then((info) => {
-              if (!info.connected) return;
+              // Ignore stale verification responses if a disconnect, unmount, or newer sync occurred
+              if (sessionSyncEpochRef.current !== syncEpoch) return;
+              if (!info.connected) {
+                // If this embedded tab was already in Live Mode, an authoritative connected: false
+                // response must reset it back to Sandbox Mode immediately.
+                if (modeRef.current === 'live') {
+                  resetToSandboxLocal();
+                }
+                return;
+              }
               const verifiedProvider = info.provider || nextProvider;
               sessionExpiredNotifiedRef.current = false;
               sealedSessionRef.current = info.sealedSession;
+              modeRef.current = 'live';
               queryCache.clear();
               clientRef.current.updateConfig({
                 mode: 'live',
@@ -485,12 +502,14 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
               setSessionVersion((v) => v + 1);
             })
             .catch(() => {
-              // Keep sibling embedded tab safely in its current state if cookies are blocked
+              // Keep sibling embedded tab safely in its current state if verification fails transiently
             });
           return;
         }
 
         // Top-level browser tabs share the HttpOnly cookie jar automatically.
+        sessionSyncEpochRef.current += 1;
+        modeRef.current = 'live';
         sessionExpiredNotifiedRef.current = false;
         sealedSessionRef.current = undefined;
         queryCache.clear();
@@ -520,6 +539,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     };
 
     return () => {
+      sessionSyncEpochRef.current += 1;
       channel.close();
       if (broadcastChannelRef.current === channel) {
         broadcastChannelRef.current = null;
@@ -531,9 +551,10 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     const restoreSession = async () => {
+      const restoreEpoch = sessionSyncEpochRef.current;
       try {
         const info = await clientRef.current.getSession();
-        if (cancelled) return;
+        if (cancelled || sessionSyncEpochRef.current !== restoreEpoch) return;
         setPersistentSecretConfigured(info.persistentSecretConfigured);
 
         if (info.connected && (info.provider || info.region)) {
@@ -541,6 +562,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
             info.provider || buildDefaultProviderConfig('rest-v2', info.region || 'us');
           sessionExpiredNotifiedRef.current = false;
           sealedSessionRef.current = info.sealedSession;
+          modeRef.current = 'live';
           clientRef.current.updateConfig({
             mode: 'live',
             region: restoredProvider.region,
@@ -897,6 +919,8 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       }
       const sessionInfo = await clientRef.current.createSession(trimmed, newProvider, rememberDays);
       const resolvedProvider = sessionInfo.provider || newProvider;
+      sessionSyncEpochRef.current += 1;
+      modeRef.current = 'live';
       sessionExpiredNotifiedRef.current = false;
       sealedSessionRef.current = sessionInfo.sealedSession;
       queryCache.clear();
@@ -958,6 +982,8 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   const extendLiveSession = useCallback(
     async (extendDays: ExtendDurationDays) => {
       const sessionInfo = await clientRef.current.extendSession(extendDays);
+      sessionSyncEpochRef.current += 1;
+      modeRef.current = 'live';
       sessionExpiredNotifiedRef.current = false;
       sealedSessionRef.current = sessionInfo.sealedSession;
       const nextProvider = sessionInfo.provider || providerConfig;

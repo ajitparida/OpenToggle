@@ -1,14 +1,11 @@
 // @vitest-environment node
-import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
-import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import os from 'node:os';
-import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
 import express from 'express';
@@ -433,34 +430,7 @@ describe('Real provider proxy integration & DNS-rebinding prevention', () => {
   });
 
   it('performs a real TLS handshake against a local HTTPS server verifying SNI, certificate hostname enforcement, DNS pinning, and redirect blocking', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-tls-test-'));
-    const keyPath = path.join(tmpDir, 'server.key');
-    const certPath = path.join(tmpDir, 'server.crt');
-
-    execFileSync(
-      'openssl',
-      [
-        'req',
-        '-x509',
-        '-newkey',
-        'rsa:2048',
-        '-keyout',
-        keyPath,
-        '-out',
-        certPath,
-        '-days',
-        '1',
-        '-nodes',
-        '-subj',
-        '/CN=api.pinned-test.example',
-        '-addext',
-        'subjectAltName=DNS:api.pinned-test.example',
-      ],
-      { stdio: 'pipe' }
-    );
-
-    const keyPem = fs.readFileSync(keyPath, 'utf8');
-    const certPem = fs.readFileSync(certPath, 'utf8');
+    const { keyPem, certPem } = generateSelfSignedTlsCert('api.pinned-test.example');
 
     const observedSnis: Array<string | false | null | undefined> = [];
     const observedHosts: Array<string | undefined> = [];
@@ -608,7 +578,114 @@ describe('Real provider proxy integration & DNS-rebinding prevention', () => {
       ).rejects.toMatchObject({ code: 'ERR_TLS_CERT_ALTNAME_INVALID' });
     } finally {
       await new Promise<void>((resolve) => tlsServer.close(() => resolve()));
-      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
+
+/**
+ * Pure-Node (node:crypto) ephemeral self-signed X.509 v3 certificate generator with
+ * BasicConstraints(CA:TRUE) and SubjectAltName(DNS:<hostname>) so TLS integration tests
+ * have zero dependency on an external `openssl` binary or temporary files on disk.
+ */
+function derLength(length: number): Buffer {
+  if (length < 0x80) return Buffer.from([length]);
+  const bytes: number[] = [];
+  let n = length;
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n >>>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derTag(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derLength(content.length), content]);
+}
+
+function derSeq(...items: Buffer[]): Buffer {
+  return derTag(0x30, Buffer.concat(items));
+}
+
+function derSet(...items: Buffer[]): Buffer {
+  return derTag(0x31, Buffer.concat(items));
+}
+
+function derInteger(bytes: Buffer): Buffer {
+  const needsZeroPad = bytes.length === 0 || (bytes[0] & 0x80) !== 0;
+  return derTag(0x02, needsZeroPad ? Buffer.concat([Buffer.from([0x00]), bytes]) : bytes);
+}
+
+function derOid(oid: string): Buffer {
+  const parts = oid.split('.').map(Number);
+  const out = [parts[0] * 40 + parts[1]];
+  for (let i = 2; i < parts.length; i++) {
+    let val = parts[i];
+    const encoded: number[] = [val & 0x7f];
+    val >>>= 7;
+    while (val > 0) {
+      encoded.unshift((val & 0x7f) | 0x80);
+      val >>>= 7;
+    }
+    out.push(...encoded);
+  }
+  return derTag(0x06, Buffer.from(out));
+}
+
+function derUtcTime(date: Date): Buffer {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const yy = pad(date.getUTCFullYear() % 100);
+  const mm = pad(date.getUTCMonth() + 1);
+  const dd = pad(date.getUTCDate());
+  const hh = pad(date.getUTCHours());
+  const mi = pad(date.getUTCMinutes());
+  const ss = pad(date.getUTCSeconds());
+  return derTag(0x17, Buffer.from(`${yy}${mm}${dd}${hh}${mi}${ss}Z`, 'ascii'));
+}
+
+function generateSelfSignedTlsCert(dnsName: string): { keyPem: string; certPem: string } {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const spkiDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+
+  // sha256WithRSAEncryption (1.2.840.113549.1.1.11)
+  const sha256RsaAlgId = derSeq(derOid('1.2.840.113549.1.1.11'), Buffer.from([0x05, 0x00]));
+  const name = derSeq(derSet(derSeq(derOid('2.5.4.3'), derTag(0x0c, Buffer.from(dnsName, 'utf8')))));
+  const now = Date.now();
+  const validity = derSeq(derUtcTime(new Date(now - 3600_000)), derUtcTime(new Date(now + 86400_000)));
+  const serial = derInteger(crypto.randomBytes(12));
+
+  // BasicConstraints (2.5.29.19, critical, cA = TRUE) + SubjectAltName (2.5.29.17, dNSName)
+  const basicConstraintsExt = derSeq(
+    derOid('2.5.29.19'),
+    Buffer.from([0x01, 0x01, 0xff]),
+    derTag(0x04, derSeq(Buffer.from([0x01, 0x01, 0xff])))
+  );
+  const sanExt = derSeq(
+    derOid('2.5.29.17'),
+    derTag(0x04, derSeq(derTag(0x82, Buffer.from(dnsName, 'ascii'))))
+  );
+  const extensions = derTag(0xa3, derSeq(basicConstraintsExt, sanExt));
+
+  const tbsCertificate = derSeq(
+    derTag(0xa0, derInteger(Buffer.from([0x02]))), // v3
+    serial,
+    sha256RsaAlgId,
+    name,
+    validity,
+    name,
+    spkiDer,
+    extensions
+  );
+
+  const signature = crypto.sign('sha256', tbsCertificate, privateKey);
+  const certDer = derSeq(
+    tbsCertificate,
+    sha256RsaAlgId,
+    derTag(0x03, Buffer.concat([Buffer.from([0x00]), signature]))
+  );
+
+  const certBase64 = certDer.toString('base64').match(/.{1,64}/g)?.join('\n') ?? '';
+  return {
+    keyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }) as string,
+    certPem: `-----BEGIN CERTIFICATE-----\n${certBase64}\n-----END CERTIFICATE-----\n`,
+  };
+}

@@ -657,4 +657,233 @@ describe('WorkspaceContext', () => {
       }
     }
   });
+
+  it('ignores a delayed connected: true verification response if DISCONNECTED arrived while verification was in flight', async () => {
+    const euProvider = buildDefaultProviderConfig('rest-v2', 'eu');
+    let sessionCallCount = 0;
+    let resolveDelayedSession: ((res: Response) => void) | null = null;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/session')) {
+        sessionCallCount += 1;
+        // 1st call: startup restoreSession -> sandbox
+        if (sessionCallCount === 1) {
+          return makeJsonResponse({ connected: false, persistentSecretConfigured: true });
+        }
+        // 2nd call: in-flight embedded SESSION_UPDATED verification (deferred)
+        return await new Promise<Response>((resolve) => {
+          resolveDelayedSession = resolve;
+        });
+      }
+      return makeJsonResponse({ ok: true, status: 'operational' });
+    });
+
+    const originalTopDescriptor = Object.getOwnPropertyDescriptor(window, 'top');
+    Object.defineProperty(window, 'top', {
+      configurable: true,
+      value: {},
+    });
+
+    const peerChannel = new MockBroadcastChannel('ft_console_session_sync');
+    try {
+      render(
+        <WorkspaceProvider>
+          <WorkspaceHarness />
+        </WorkspaceProvider>
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('mode').textContent).toBe('sandbox');
+        expect(sessionCallCount).toBe(1);
+      });
+
+      // Tab A broadcasts SESSION_UPDATED -> Tab B begins deferred GET /api/session
+      act(() => {
+        peerChannel.postMessage({
+          type: 'SESSION_UPDATED',
+          senderId: 'tab-a',
+          region: 'eu',
+          provider: euProvider,
+          rememberDays: 7,
+          expiresAt: Date.now() + 86400_000,
+          maxExpiresAt: Date.now() + 86400_000,
+          idleExpiresAt: Date.now() + 3600_000,
+          callerIdentity: { email: 'stale@acme.eu' },
+        });
+      });
+
+      await waitFor(() => {
+        expect(sessionCallCount).toBe(2);
+        expect(resolveDelayedSession).not.toBeNull();
+      });
+
+      // Tab A disconnects and broadcasts DISCONNECTED before verification completes
+      act(() => {
+        peerChannel.postMessage({
+          type: 'DISCONNECTED',
+          senderId: 'tab-a',
+          reason: 'logout',
+        });
+      });
+
+      // Now the earlier in-flight verification finally resolves with connected: true
+      await act(async () => {
+        resolveDelayedSession?.(
+          makeJsonResponse({
+            connected: true,
+            region: 'eu',
+            provider: euProvider,
+            rememberDays: 7,
+            expiresAt: Date.now() + 86400_000,
+            maxExpiresAt: Date.now() + 86400_000,
+            idleExpiresAt: Date.now() + 3600_000,
+            persistentSecretConfigured: true,
+            sealedSession: 'v3.k1.9999999999999.iv.tag.cipher',
+            callerIdentity: { email: 'stale@acme.eu' },
+          })
+        );
+        await Promise.resolve();
+      });
+
+      // Tab B must remain safely in Sandbox Mode and NOT undo the disconnect
+      expect(screen.getByTestId('mode').textContent).toBe('sandbox');
+      expect(screen.getByTestId('email').textContent).not.toBe('stale@acme.eu');
+    } finally {
+      peerChannel.close();
+      if (originalTopDescriptor) {
+        Object.defineProperty(window, 'top', originalTopDescriptor);
+      }
+    }
+  });
+
+  it('resets a currently Live embedded tab to Sandbox Mode on connected: false and blocks earlier in-flight connected: true responses', async () => {
+    const euProvider = buildDefaultProviderConfig('rest-v2', 'eu');
+    let sessionCallCount = 0;
+    let resolveEarlierInFlight: ((res: Response) => void) | null = null;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/session')) {
+        sessionCallCount += 1;
+        // 1st call: startup restores Live Mode
+        if (sessionCallCount === 1) {
+          return makeJsonResponse({
+            connected: true,
+            region: 'eu',
+            provider: euProvider,
+            rememberDays: 7,
+            expiresAt: Date.now() + 86400_000,
+            maxExpiresAt: Date.now() + 86400_000,
+            idleExpiresAt: Date.now() + 3600_000,
+            persistentSecretConfigured: true,
+            sealedSession: 'v3.k1.9999999999999.iv.tag.initial',
+            callerIdentity: { email: 'live-iframe@acme.eu' },
+          });
+        }
+        // 2nd call: slow earlier verification that will later resolve with connected: true
+        if (sessionCallCount === 2) {
+          return await new Promise<Response>((resolve) => {
+            resolveEarlierInFlight = resolve;
+          });
+        }
+        // 3rd call: newer verification returning authoritative connected: false
+        return makeJsonResponse({ connected: false, persistentSecretConfigured: true });
+      }
+      if (url.includes('/api/provider/projects')) {
+        return makeJsonResponse({
+          items: [
+            {
+              _id: 'p1',
+              key: 'live-iframe-proj',
+              name: 'Live Iframe Project',
+              tags: [],
+              environments: {
+                items: [{ _id: 'e1', key: 'prod', name: 'Prod', color: '00A47C', apiKey: 'k', mobileKey: 'm' }],
+              },
+            },
+          ],
+        });
+      }
+      return makeJsonResponse({ ok: true, status: 'operational' });
+    });
+
+    const originalTopDescriptor = Object.getOwnPropertyDescriptor(window, 'top');
+    Object.defineProperty(window, 'top', {
+      configurable: true,
+      value: {},
+    });
+
+    const peerChannel = new MockBroadcastChannel('ft_console_session_sync');
+    try {
+      render(
+        <WorkspaceProvider>
+          <WorkspaceHarness />
+        </WorkspaceProvider>
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('mode').textContent).toBe('live');
+        expect(screen.getByTestId('email').textContent).toBe('live-iframe@acme.eu');
+      });
+
+      const broadcastPayload = {
+        type: 'SESSION_UPDATED',
+        senderId: 'other-iframe-tab',
+        region: 'eu',
+        provider: euProvider,
+        rememberDays: 7,
+        expiresAt: Date.now() + 86400_000,
+        maxExpiresAt: Date.now() + 86400_000,
+        idleExpiresAt: Date.now() + 3600_000,
+        callerIdentity: { email: 'live-iframe@acme.eu' },
+      };
+
+      // Trigger earlier slow verification (call #2)
+      act(() => {
+        peerChannel.postMessage(broadcastPayload);
+      });
+      await waitFor(() => {
+        expect(sessionCallCount).toBe(2);
+        expect(resolveEarlierInFlight).not.toBeNull();
+      });
+
+      // Trigger newer verification (call #3) which returns authoritative connected: false
+      await act(async () => {
+        peerChannel.postMessage(broadcastPayload);
+      });
+
+      // Already-Live tab must reset back to Sandbox Mode immediately
+      await waitFor(() => {
+        expect(screen.getByTestId('mode').textContent).toBe('sandbox');
+      });
+
+      // Resolving the earlier in-flight verification with connected: true must NOT restore Live Mode
+      await act(async () => {
+        resolveEarlierInFlight?.(
+          makeJsonResponse({
+            connected: true,
+            region: 'eu',
+            provider: euProvider,
+            rememberDays: 7,
+            expiresAt: Date.now() + 86400_000,
+            maxExpiresAt: Date.now() + 86400_000,
+            idleExpiresAt: Date.now() + 3600_000,
+            persistentSecretConfigured: true,
+            sealedSession: 'v3.k1.9999999999999.iv.tag.stale',
+            callerIdentity: { email: 'resurrected@acme.eu' },
+          })
+        );
+        await Promise.resolve();
+      });
+
+      expect(screen.getByTestId('mode').textContent).toBe('sandbox');
+      expect(screen.getByTestId('email').textContent).not.toBe('resurrected@acme.eu');
+    } finally {
+      peerChannel.close();
+      if (originalTopDescriptor) {
+        Object.defineProperty(window, 'top', originalTopDescriptor);
+      }
+    }
+  });
 });
