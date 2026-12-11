@@ -15,7 +15,7 @@ A React + Express + Vercel Serverless feature toggle management console built fo
   - Queries only pinned environments in lightweight summary mode (`env=...&summary=1`), incrementally fetches newly pinned columns without reloading the whole table, and loads archived flags on demand.
   - Includes 30-day **Activity Sparklines** per flag with hover tooltips, tokenized search (`status:on|off`, `is:temporary|permanent`, `kind:boolean`, `tag:...`), sorting, tag filtering, targeting status filters, lifecycle tabs (`Active`, `Temporary`, `Archived`), and bulk archive actions.
 - **Flow-Chart Flag Targeting & Inspector**
-  - Visual flow-chart targeting editor with a `Visual | JSON` switcher, live JSON schema validation, prerequisites, individual targets, targeting rules, percentage rollouts, default rule, evaluation simulator, and floating `Review and save` workflow.
+  - Visual flow-chart targeting editor with a `Visual | JSON` switcher, live JSON schema validation, prerequisites (resolving variation IDs strictly against the target prerequisite flag), individual targets, targeting rules (saving granular Semantic Patch edits that preserve existing rule IDs), percentage rollouts, default rule, evaluation simulator, and floating `Review and save` workflow.
   - Synchronized pinned environment strip and collapsible right-hand inspector sidebar (plus mobile inspector sheet) with inline Description, Tags, SDK availability, and Permanent flag toggles.
 - **Audiences, Change History & Side-by-Side Audit Diff**
   - Reusable **Segments** management and **Contexts** browser with live flag evaluation preview and sandbox context creation.
@@ -116,13 +116,13 @@ npm run start          # Start production server on port 3000 (Node.js >= 22.18.
 
 The repository includes a full-stack automated test suite built with **Vitest**, **@vitest/coverage-v8**, and **React Testing Library** (`jsdom`), configured in `vitest.config.ts`.
 
-- **Test Suite (`tests/`)**: 17 test files covering 115+ test cases across:
-  - `tests/api/` — DNS-pinned HTTPS transport & DNS-rebinding regression tests, real Express HTTP proxy integration tests, strict provider/auth validation, AES-256-GCM session crypto & key rotation, CSRF/origin checks, rate limiting, health probes, and Vercel proxy routing.
-  - `tests/config/` — Client provider registry and defaults.
-  - `tests/utils/` — Audit diff isolation, formatters, clipboard, flag lifecycle, keyboard shortcuts, lazy chunk retry, pinned env storage, and query cache.
+- **Test Suite (`tests/`)**: 18 test files covering 141 test cases across:
+  - `tests/api/` — DNS-pinned HTTPS transport & DNS-rebinding regression tests, strict IPv6 global-unicast allowlist checks, real Express HTTP proxy integration tests, strict provider/auth validation, AES-256-GCM session crypto, key rotation, server-side revocation & serverless secret enforcement, CSRF/origin checks, LRU-capped rate limiting, deployment-aware security headers, health probes, and Vercel proxy routing.
+  - `tests/config/` — Client provider registry, support levels, and defaults.
+  - `tests/utils/` — Audit diff isolation, granular targeting rule patch diffing, prerequisite variation resolution, clipboard, flag lifecycle, keyboard shortcuts, lazy chunk retry, pinned env storage, and generation/namespace-isolated query cache.
   - `tests/services/` — Local sandbox engine and typed provider API client (`FlagApiClient`).
-  - `tests/context/` — `ToastContext` and `WorkspaceContext` (live/sandbox sessions, `BroadcastChannel` sync, shortcuts, environment pinning).
-  - `tests/components/` — App shell, navigation, command palette, keyboard shortcuts modal, review-and-save modal, session expiry banner, flags list & sparklines, create flag drawer, flag detail tabs (targeting, variations, settings), segments, contexts, projects/environments, audit log/diff panel, and connection modal.
+  - `tests/context/` — `ToastContext` and `WorkspaceContext` (live/sandbox transitions, session isolation, `BroadcastChannel` sync, shortcuts, environment pinning).
+  - `tests/components/` — App shell, navigation, command palette, keyboard shortcuts modal, review-and-save modal, session expiry banner, flags list (including sandbox-to-live isolation) & sparklines, create flag drawer, flag detail tabs (targeting, variations, settings), segments, contexts, projects/environments, audit log/diff panel, and connection modal (including experimental provider badges).
 - **Enforced Tiered V8 Coverage Thresholds** (statements, lines, functions):
   - **Core logic >= 90%**: `api/**/*.ts`, `src/utils/**/*.ts`, `src/config/**/*.ts`, `src/services/**/*.ts`, `src/context/**/*.{ts,tsx}`
   - **React UI >= 75%**: `src/components/**/*.{ts,tsx}`, `src/App.tsx`
@@ -144,3 +144,8 @@ The repository includes a full-stack automated test suite built with **Vitest**,
 - `src/utils/` — Audit diff engine (`auditDiff.ts`), pinned environment persistence (`pinnedEnvsStorage.ts`), query cache (`queryCache.ts`), lazy chunk retry (`lazyWithRetry.ts`), flag lifecycle helpers (`flagLifecycle.ts`), formatters (`formatters.ts`), keyboard helpers (`keyboard.ts`), clipboard utilities (`clipboard.ts`), and unmount-safe timer hook (`useSafeTimeout.ts`).
 - `src/components/` — Modular UI views and modals (`FlagsListView`, `FlagListItem`, `FlagActivitySparkline`, `FlagDetailView`, `FlagTargetingTab`, `FlagVariationsTab`, `FlagSettingsTab`, `CreateFlagDrawer`, `AuditLogView`, `AuditDiffPanel`, `SegmentsView`, `ContextsView`, `ProjectsEnvsView`, `Sidebar`, `TopBar`, `MobileNavShell`, `ApiStatusIndicator`, `CommandPaletteModal`, `KeyboardShortcutsModal`, `ConnectionModal`, `SessionExpiryBanner`, `ReviewSaveModal`, `ToastContainer`).
 - `tests/` & `vitest.config.ts` — Full-stack unit, API, context, and React UI test suite and tiered V8 coverage configuration.
+- `TODO.md` — Tracked backlog of deferred optimizations and future enhancements.
+
+## Roadmap / Deferred Optimizations
+
+See [`TODO.md`](./TODO.md) for planned follow-up work, including server-managed shared read-only sessions with personal write-key elevation, public-deployment access gating, shared-read response caching, and distributed revocation/rate-limit storage for multi-instance serverless deployments.
