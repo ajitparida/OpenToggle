@@ -355,7 +355,23 @@ describe('formatters', () => {
       ],
     };
 
-    const liveDiff = diffFlagEnvironmentConfig(flag, original, draft, true);
+    const otherFlag: FeatureFlag = {
+      key: 'other-flag',
+      name: 'Other Flag',
+      description: '',
+      kind: 'boolean',
+      creationDate: Date.now(),
+      temporary: false,
+      archived: false,
+      tags: [],
+      variations: [
+        { _id: 'other-var-on', value: true, name: 'Enabled' },
+        { _id: 'other-var-off', value: false, name: 'Disabled' },
+      ],
+      environments: {},
+    };
+
+    const liveDiff = diffFlagEnvironmentConfig(flag, original, draft, true, [flag, otherFlag]);
     expect(liveDiff.changesSummary).toHaveLength(6);
     expect(liveDiff.instructions.map((i) => i.kind)).toEqual([
       'turnFlagOn',
@@ -368,8 +384,20 @@ describe('formatters', () => {
       'removeRule',
       'addRule',
     ]);
+    // F-H2: Prerequisite variationId MUST come from the prerequisite flag, never the current flag
+    const addPrereq = liveDiff.instructions.find((i) => i.kind === 'addPrerequisite');
+    expect(addPrereq).toMatchObject({
+      kind: 'addPrerequisite',
+      key: 'other-flag',
+      variationId: 'other-var-on',
+    });
 
-    const sandboxDiff = diffFlagEnvironmentConfig(flag, original, draft, false);
+    // Missing prerequisite flag metadata throws instead of corrupting LaunchDarkly with wrong variationId
+    expect(() => diffFlagEnvironmentConfig(flag, original, draft, true, [flag])).toThrow(
+      /Unable to resolve variation ID for prerequisite flag "other-flag"/
+    );
+
+    const sandboxDiff = diffFlagEnvironmentConfig(flag, original, draft, false, [flag, otherFlag]);
     expect(sandboxDiff.instructions.map((i) => i.kind)).toEqual([
       'turnFlagOn',
       'updateOffVariation',
@@ -390,6 +418,110 @@ describe('formatters', () => {
       'turnFlagOff',
       'updateFallthroughVariationOrRollout',
     ]);
+  });
+
+  it('preserves existing rule IDs via granular Semantic Patch ops when editing and reordering rules (M-F1)', () => {
+    const flag: FeatureFlag = {
+      key: 'targeted-flag',
+      name: 'Targeted Flag',
+      description: '',
+      kind: 'boolean',
+      creationDate: Date.now(),
+      temporary: false,
+      archived: false,
+      tags: [],
+      variations: [
+        { _id: 'v-on', value: true, name: 'On' },
+        { _id: 'v-off', value: false, name: 'Off' },
+      ],
+      environments: {},
+    };
+
+    const original: FlagEnvironmentConfig = {
+      on: true,
+      archived: false,
+      lastModified: 1000,
+      version: 1,
+      offVariation: 1,
+      fallthrough: { variation: 1 },
+      prerequisites: [],
+      targets: [],
+      rules: [
+        {
+          _id: 'rule-keep-untouched',
+          description: 'Keep me',
+          clauses: [{ _id: 'c-1', contextKind: 'user', attribute: 'tier', op: 'in', values: ['gold'], negate: false }],
+          variation: 0,
+        },
+        {
+          _id: 'rule-edit-me',
+          description: 'Old description',
+          clauses: [
+            { _id: 'c-keep', contextKind: 'user', attribute: 'country', op: 'in', values: ['US'], negate: false },
+            { _id: 'c-remove', contextKind: 'user', attribute: 'beta', op: 'in', values: [true], negate: false },
+          ],
+          variation: 0,
+        },
+        {
+          _id: 'rule-delete-me',
+          description: 'Remove me',
+          clauses: [{ _id: 'c-del', contextKind: 'user', attribute: 'email', op: 'endsWith', values: ['@old.test'], negate: false }],
+          variation: 1,
+        },
+      ],
+    };
+
+    const draft: FlagEnvironmentConfig = {
+      ...original,
+      rules: [
+        // Reordered: edited rule moved before untouched rule, deleted rule removed, new rule added
+        {
+          _id: 'rule-edit-me',
+          description: 'Updated description',
+          clauses: [
+            { _id: 'c-keep', contextKind: 'user', attribute: 'country', op: 'in', values: ['US', 'CA'], negate: false },
+            { contextKind: 'user', attribute: 'plan', op: 'in', values: ['enterprise'], negate: false },
+          ],
+          variation: 1,
+        },
+        original.rules[0],
+        {
+          _id: 'rule-brand-new',
+          description: 'Brand new rule',
+          clauses: [{ contextKind: 'user', attribute: 'org', op: 'in', values: ['acme'], negate: false }],
+          variation: 0,
+        },
+      ],
+    };
+
+    const diff = diffFlagEnvironmentConfig(flag, original, draft, true, [flag]);
+    expect(diff.instructions).toEqual([
+      { kind: 'removeRule', ruleId: 'rule-delete-me' },
+      { kind: 'updateRuleDescription', ruleId: 'rule-edit-me', description: 'Updated description' },
+      { kind: 'removeClauses', ruleId: 'rule-edit-me', clauseIds: ['c-remove'] },
+      {
+        kind: 'updateClause',
+        ruleId: 'rule-edit-me',
+        clauseId: 'c-keep',
+        clause: { contextKind: 'user', attribute: 'country', op: 'in', values: ['US', 'CA'], negate: false },
+      },
+      {
+        kind: 'addClauses',
+        ruleId: 'rule-edit-me',
+        clauses: [{ contextKind: 'user', attribute: 'plan', op: 'in', values: ['enterprise'], negate: false }],
+      },
+      { kind: 'updateRuleVariationOrRollout', ruleId: 'rule-edit-me', variationId: 'v-off' },
+      {
+        kind: 'addRule',
+        description: 'Brand new rule',
+        clauses: [{ contextKind: 'user', attribute: 'org', op: 'in', values: ['acme'], negate: false }],
+        variationId: 'v-on',
+      },
+      { kind: 'reorderRules', ruleIds: ['rule-edit-me', 'rule-keep-untouched'] },
+    ]);
+    // Untouched rule is never removed or re-added
+    expect(diff.instructions.some((i) => i.kind === 'removeRule' && i.ruleId === 'rule-keep-untouched')).toBe(false);
+    expect(diff.instructions.some((i) => i.kind === 'removeRule' && i.ruleId === 'rule-edit-me')).toBe(false);
   });
 });
 
@@ -618,6 +750,43 @@ describe('queryCache', () => {
     expect(buildFlagDetailCacheKey('live', 'us', 'proj', 'my-flag')).toBe(
       'flagDetail:live:us:proj:my-flag'
     );
+  });
+
+  it('prevents stale in-flight fetches from repopulating cache after clear or namespace switch (M-F6)', async () => {
+    queryCache.setNamespace('sandbox:0:rest-v2:https://app.launchdarkly.com');
+    let resolveFetch!: (value: string[]) => void;
+    const inflightPromise = queryCache.fetchDeduped(
+      'flags:default',
+      () =>
+        new Promise<string[]>((resolve) => {
+          resolveFetch = resolve;
+        })
+    );
+
+    // Switch namespace (simulating live account connection) while sandbox fetch is still in flight
+    const prevGen = queryCache.getGeneration();
+    queryCache.setNamespace('live:1:rest-v2:https://app.launchdarkly.com');
+    expect(queryCache.getGeneration()).toBeGreaterThan(prevGen);
+    expect(queryCache.getNamespace()).toBe('live:1:rest-v2:https://app.launchdarkly.com');
+
+    // Old fetch resolves afterwards — MUST NOT populate the new namespace cache
+    resolveFetch(['stale-sandbox-flag']);
+    await inflightPromise;
+    expect(queryCache.get('flags:default')).toBeNull();
+
+    // Also verify clear() increments generation and blocks stale in-flight writeback
+    let resolveSecond!: (value: string) => void;
+    const second = queryCache.fetchDeduped(
+      'k-stale',
+      () =>
+        new Promise<string>((resolve) => {
+          resolveSecond = resolve;
+        })
+    );
+    queryCache.clear();
+    resolveSecond('stale-value');
+    await second;
+    expect(queryCache.get('k-stale')).toBeNull();
   });
 });
 

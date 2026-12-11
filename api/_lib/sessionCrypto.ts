@@ -29,7 +29,6 @@ export const CLIENT_CSRF_VALUE = 'ft-console';
 const ALLOWED_CSRF_VALUES = new Set(['ft-console', 'ld-console']);
 
 export const CLIENT_CONTEXT_HEADER = 'x-ft-context';
-const LEGACY_CLIENT_CONTEXT_HEADER = 'x-ld-context';
 export const SEALED_SESSION_HEADER = 'x-ft-session';
 const LEGACY_SEALED_SESSION_HEADER = 'x-ld-session';
 export const SESSION_REFRESH_HEADER = 'x-ft-session-refresh';
@@ -59,14 +58,20 @@ const SESSION_PATCH_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 const SESSION_PATCH_MAX_ATTEMPTS = 15;
 const PROXY_WINDOW_MS = 60 * 1000; // 1 minute
 const PROXY_MAX_ATTEMPTS = 180;
-const MAX_RATE_LIMIT_IPS = 2000;
+export const MAX_RATE_LIMIT_IPS = 2000;
 const sessionPostHits = new Map<string, number[]>();
 const sessionPatchHits = new Map<string, number[]>();
 const proxyHits = new Map<string, number[]>();
+
+// Bounded in-memory server-side session revocation store (key -> expiry epoch ms)
+export const MAX_REVOKED_SESSIONS = 10_000;
+const revokedSessions = new Map<string, number>();
+
 let weakSecretWarned = false;
 
 export interface SealedSessionPayload {
   v: 3;
+  jti?: string;
   apiKey: string;
   region: ApiRegion;
   provider: ServerProviderConfig;
@@ -97,6 +102,7 @@ export interface ReadSessionResult {
   rotatedKey: boolean;
   legacyCookieName: boolean;
   ephemeralMismatch: boolean;
+  revoked: boolean;
 }
 
 // Ephemeral fallback key for local preview when SESSION_SECRET is unset (in-memory only)
@@ -178,6 +184,82 @@ export function isPersistentSecretConfigured(): boolean {
   return Boolean(envSecret && envSecret.length >= 16);
 }
 
+export function isPersistentSecretRequired(): boolean {
+  if (isAiStudioPreviewRuntime()) return false;
+  return (
+    process.env.VERCEL === '1' ||
+    process.env.REQUIRE_PERSISTENT_SESSION_SECRET === 'true'
+  );
+}
+
+function hashTokenForRevocation(rawToken: string): string {
+  return `tok:${crypto.createHash('sha256').update(rawToken).digest('hex').slice(0, 32)}`;
+}
+
+function sweepRevokedSessions(now: number): void {
+  for (const [key, exp] of revokedSessions) {
+    if (exp <= now) {
+      revokedSessions.delete(key);
+    }
+  }
+  if (revokedSessions.size > MAX_REVOKED_SESSIONS) {
+    const targetSize = Math.floor(MAX_REVOKED_SESSIONS * 0.8);
+    for (const key of revokedSessions.keys()) {
+      revokedSessions.delete(key);
+      if (revokedSessions.size <= targetSize) break;
+    }
+  }
+}
+
+export function revokeSession(
+  payload: Pick<SealedSessionPayload, 'jti' | 'exp' | 'idleExp' | 'maxExp'> | null | undefined,
+  rawToken?: string | null,
+  now = Date.now()
+): void {
+  const effectiveExp = payload
+    ? Math.min(computeEffectiveExpiry(payload), now + HARD_MAX_LIFETIME_MS)
+    : now + EPHEMERAL_SESSION_MAX_MS;
+  if (effectiveExp <= now) return;
+
+  if (payload?.jti && typeof payload.jti === 'string' && payload.jti.trim()) {
+    const jtiKey = `jti:${payload.jti.trim()}`;
+    revokedSessions.delete(jtiKey);
+    revokedSessions.set(jtiKey, effectiveExp);
+  } else if (rawToken && rawToken.trim()) {
+    const tokKey = hashTokenForRevocation(rawToken.trim());
+    revokedSessions.delete(tokKey);
+    revokedSessions.set(tokKey, effectiveExp);
+  }
+
+  if (revokedSessions.size > MAX_REVOKED_SESSIONS) {
+    sweepRevokedSessions(now);
+  }
+}
+
+export function isSessionRevoked(
+  payload: Pick<SealedSessionPayload, 'jti'> | null | undefined,
+  rawToken?: string | null,
+  now = Date.now()
+): boolean {
+  if (payload?.jti && typeof payload.jti === 'string' && payload.jti.trim()) {
+    const jtiKey = `jti:${payload.jti.trim()}`;
+    const exp = revokedSessions.get(jtiKey);
+    if (exp !== undefined) {
+      if (exp > now) return true;
+      revokedSessions.delete(jtiKey);
+    }
+  }
+  if (rawToken && rawToken.trim()) {
+    const tokKey = hashTokenForRevocation(rawToken.trim());
+    const exp = revokedSessions.get(tokKey);
+    if (exp !== undefined) {
+      if (exp > now) return true;
+      revokedSessions.delete(tokKey);
+    }
+  }
+  return false;
+}
+
 export function sanitizeErrorMessage(raw: string): string {
   return raw
     .replace(/(?:api|ser|pat|sk|secret|sdk|mob)[_.-][a-zA-Z0-9._-]{6,}/gi, '[REDACTED_TOKEN]')
@@ -230,6 +312,7 @@ export function createSessionPayload(
   const idleExp = Math.min(now + IDLE_TIMEOUT_MS, maxExp);
   return {
     v: 3,
+    jti: crypto.randomBytes(16).toString('hex'),
     apiKey: apiKey.trim(),
     region: provider.region,
     provider,
@@ -388,9 +471,15 @@ export function unsealSession(
         provider = buildDefaultServerProviderConfig('rest-v2', legacyRegion);
       }
 
+      const jti =
+        typeof parsed.jti === 'string' && /^[a-fA-F0-9_-]{8,64}$/.test(parsed.jti.trim())
+          ? parsed.jti.trim()
+          : undefined;
+
       return {
         payload: {
           v: 3,
+          ...(jti ? { jti } : {}),
           apiKey: parsed.apiKey.trim(),
           region: provider.region,
           provider,
@@ -495,30 +584,38 @@ export function isHttpsRequest(req: IncomingMessage): boolean {
   return process.env.NODE_ENV === 'production';
 }
 
+function isBrowserIframeFetchDest(req: IncomingMessage): boolean {
+  const secFetchDest = (getHeader(req, 'sec-fetch-dest') || '').trim().toLowerCase();
+  return secFetchDest === 'iframe' || secFetchDest === 'frame';
+}
+
 export function isEmbeddedPreviewRequest(req: IncomingMessage): boolean {
   if (isAiStudioPreviewRuntime()) {
     return true;
   }
 
+  // Only honor browser-enforced Fetch Metadata (never client-spoofable custom headers)
   if (process.env.ALLOW_EMBEDDED_IFRAME === 'true') {
-    const secFetchDest = (getHeader(req, 'sec-fetch-dest') || '').trim().toLowerCase();
-    const secFetchSite = (getHeader(req, 'sec-fetch-site') || '').trim().toLowerCase();
-    const clientContext = (
-      getHeader(req, CLIENT_CONTEXT_HEADER) ||
-      getHeader(req, LEGACY_CLIENT_CONTEXT_HEADER) ||
-      ''
-    )
-      .trim()
-      .toLowerCase();
-    return (
-      secFetchDest === 'iframe' ||
-      secFetchDest === 'frame' ||
-      secFetchSite === 'cross-site' ||
-      clientContext === 'embedded'
-    );
+    return isBrowserIframeFetchDest(req);
   }
 
   return false;
+}
+
+/**
+ * Controls whether sealed session tokens may be returned in JSON/response headers and
+ * accepted via X-FT-Session header as a fallback for cookie-blocking embedded previews.
+ * Strictly disabled in standard production unless explicitly opted into alongside iframe mode.
+ */
+export function isSealedTokenFallbackAllowed(req: IncomingMessage): boolean {
+  if (isAiStudioPreviewRuntime()) {
+    return true;
+  }
+  return (
+    process.env.ALLOW_EMBEDDED_IFRAME === 'true' &&
+    process.env.ALLOW_EMBEDDED_TOKEN_FALLBACK === 'true' &&
+    isBrowserIframeFetchDest(req)
+  );
 }
 
 function isEphemeralCookieValue(raw: string | null | undefined): boolean {
@@ -532,7 +629,8 @@ function isEphemeralCookieValue(raw: string | null | undefined): boolean {
 export function readSessionFromRequest(req: IncomingMessage): ReadSessionResult {
   const cookieHeader = getHeader(req, 'cookie');
   const isHttps = isHttpsRequest(req);
-  const isEmbedded = isEmbeddedPreviewRequest(req);
+  const allowTokenFallback = isSealedTokenFallbackAllowed(req);
+  let revoked = false;
 
   const candidates: Array<{ raw: string | null; legacy: boolean }> = [
     { raw: parseCookieValue(cookieHeader, SECURE_SESSION_COOKIE_NAME), legacy: false },
@@ -545,6 +643,10 @@ export function readSessionFromRequest(req: IncomingMessage): ReadSessionResult 
     if (!item.raw) continue;
     const result = unsealSession(item.raw);
     if (result) {
+      if (isSessionRevoked(result.payload, item.raw)) {
+        revoked = true;
+        continue;
+      }
       return {
         session: result.payload,
         hadCookie: true,
@@ -553,30 +655,37 @@ export function readSessionFromRequest(req: IncomingMessage): ReadSessionResult 
         rotatedKey: result.rotatedKey,
         legacyCookieName: item.legacy,
         ephemeralMismatch: false,
+        revoked: false,
       };
     }
   }
 
-  // Fallback for strict cookie-blocking embedded preview iframes ONLY (never accepted on production)
-  const headerRaw = isEmbedded
+  // Fallback for strict cookie-blocking embedded preview iframes ONLY
+  const headerRaw = allowTokenFallback
     ? (getHeader(req, SEALED_SESSION_HEADER) || getHeader(req, LEGACY_SEALED_SESSION_HEADER))?.trim()
     : undefined;
   if (headerRaw) {
     const result = unsealSession(headerRaw);
     if (result) {
-      return {
-        session: result.payload,
-        hadCookie: candidates.some((c) => Boolean(c.raw)),
-        fromCookie: false,
-        sealedToken: headerRaw,
-        rotatedKey: result.rotatedKey,
-        legacyCookieName: false,
-        ephemeralMismatch: false,
-      };
+      if (isSessionRevoked(result.payload, headerRaw)) {
+        revoked = true;
+      } else {
+        return {
+          session: result.payload,
+          hadCookie: candidates.some((c) => Boolean(c.raw)),
+          fromCookie: false,
+          sealedToken: headerRaw,
+          rotatedKey: result.rotatedKey,
+          legacyCookieName: false,
+          ephemeralMismatch: false,
+          revoked: false,
+        };
+      }
     }
   }
 
   const ephemeralMismatch =
+    !revoked &&
     !isPersistentSecretConfigured() &&
     (candidates.some((c) => isEphemeralCookieValue(c.raw)) || isEphemeralCookieValue(headerRaw));
 
@@ -588,6 +697,7 @@ export function readSessionFromRequest(req: IncomingMessage): ReadSessionResult 
     rotatedKey: false,
     legacyCookieName: false,
     ephemeralMismatch,
+    revoked,
   };
 }
 
@@ -863,9 +973,7 @@ export function getClientIp(req: IncomingMessage): string {
   }
 
   if (isTrustedProxyRuntime()) {
-    const realIp = getHeader(req, 'x-real-ip')?.trim();
-    if (realIp) return realIp.slice(0, 64);
-
+    // Use the rightmost entry appended by the trusted ingress proxy; never trust spoofable X-Real-IP
     const xff = getHeader(req, 'x-forwarded-for');
     if (xff) {
       const entries = xff
@@ -894,14 +1002,18 @@ function checkSlidingWindowRateLimit(
   if (existing.length >= maxAttempts) {
     const oldestInWindow = existing[0];
     const retryAfterSec = Math.max(1, Math.ceil((oldestInWindow + windowMs - now) / 1000));
+    store.delete(ip);
     store.set(ip, existing);
     return { allowed: false, retryAfterSec };
   }
 
   existing.push(now);
+  store.delete(ip);
   store.set(ip, existing);
 
   if (store.size > MAX_RATE_LIMIT_IPS) {
+    const targetSize = Math.floor(MAX_RATE_LIMIT_IPS * 0.8);
+    // Pass 1: sweep expired IP buckets first
     for (const [key, timestamps] of store) {
       const fresh = timestamps.filter((ts) => ts > cutoff);
       if (fresh.length === 0) {
@@ -909,7 +1021,15 @@ function checkSlidingWindowRateLimit(
       } else {
         store.set(key, fresh);
       }
-      if (store.size <= MAX_RATE_LIMIT_IPS * 0.8) break;
+      if (store.size <= targetSize) break;
+    }
+    // Pass 2: if still over cap (e.g., distributed flood within window), evict oldest LRU keys
+    if (store.size > MAX_RATE_LIMIT_IPS) {
+      for (const key of store.keys()) {
+        if (key === ip) continue;
+        store.delete(key);
+        if (store.size <= targetSize) break;
+      }
     }
   }
 
@@ -1187,6 +1307,7 @@ export async function handleSessionRequest(
   const method = (req.method || 'GET').toUpperCase();
   const isHttps = isHttpsRequest(req);
   const isEmbedded = isEmbeddedPreviewRequest(req);
+  const allowTokenFallback = isSealedTokenFallbackAllowed(req);
   const persistentSecretConfigured = isPersistentSecretConfigured();
 
   if (method === 'GET') {
@@ -1197,15 +1318,21 @@ export async function handleSessionRequest(
     }
 
     const readResult = readSessionFromRequest(req);
-    const { session, hadCookie, ephemeralMismatch } = readResult;
+    const { session, hadCookie, ephemeralMismatch, revoked } = readResult;
     if (!session) {
-      if (hadCookie) {
+      if (hadCookie || revoked) {
         res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
       }
       sendJson(res, 200, {
         connected: false,
         persistentSecretConfigured,
-        reason: ephemeralMismatch ? 'secret_missing' : hadCookie ? 'expired' : undefined,
+        reason: revoked
+          ? 'revoked'
+          : ephemeralMismatch
+            ? 'secret_missing'
+            : hadCookie
+              ? 'expired'
+              : undefined,
       });
       return;
     }
@@ -1240,11 +1367,12 @@ export async function handleSessionRequest(
         idleExpiresAt: activePayload.idleExp,
         persistentSecretConfigured,
         callerIdentity,
-        sealedSession: isEmbedded ? activeSealed : undefined,
+        sealedSession: allowTokenFallback ? activeSealed : undefined,
       });
     } catch (err) {
-      // ONLY 401 clears the session cookie; 403 (insufficient permissions) and 429 (rate limit) preserve it
+      // ONLY 401 revokes & clears the session cookie; 403 and 429 preserve it
       if (err instanceof UpstreamVerifyError && err.status === 401) {
+        revokeSession(activePayload, readResult.sealedToken);
         res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
         sendJson(res, 200, {
           connected: false,
@@ -1271,7 +1399,7 @@ export async function handleSessionRequest(
         idleExpiresAt: activePayload.idleExp,
         persistentSecretConfigured,
         callerIdentity: { tokenName: 'Connected API Key' },
-        sealedSession: isEmbedded ? activeSealed : undefined,
+        sealedSession: allowTokenFallback ? activeSealed : undefined,
       });
     }
     return;
@@ -1290,6 +1418,15 @@ export async function handleSessionRequest(
       sendJson(res, 429, {
         code: 'rate_limited',
         message: `Too many connection attempts. Please wait ${rateCheck.retryAfterSec}s before trying again.`,
+      });
+      return;
+    }
+
+    if (isPersistentSecretRequired() && !persistentSecretConfigured) {
+      sendJson(res, 503, {
+        code: 'session_secret_missing',
+        message:
+          'Server configuration error: SESSION_SECRET (16+ characters) must be configured in serverless production before creating live sessions.',
       });
       return;
     }
@@ -1353,7 +1490,7 @@ export async function handleSessionRequest(
         idleExpiresAt: payload.idleExp,
         persistentSecretConfigured,
         callerIdentity,
-        sealedSession: isEmbedded ? sealed : undefined,
+        sealedSession: allowTokenFallback ? sealed : undefined,
       });
     } catch (err) {
       if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
@@ -1399,16 +1536,23 @@ export async function handleSessionRequest(
       return;
     }
 
-    const { session, hadCookie, ephemeralMismatch } = readSessionFromRequest(req);
+    const readResult = readSessionFromRequest(req);
+    const { session, hadCookie, ephemeralMismatch, revoked } = readResult;
     if (!session) {
-      if (hadCookie) {
+      if (hadCookie || revoked) {
         res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
       }
       sendJson(res, 401, {
-        code: ephemeralMismatch ? 'session_secret_missing' : 'session_expired',
-        message: ephemeralMismatch
-          ? 'Session cookie could not be decrypted because SESSION_SECRET is not set on this server. Add a 32+ character SESSION_SECRET environment variable and redeploy.'
-          : 'Your session has already expired. Please reconnect your provider API key.',
+        code: revoked
+          ? 'session_revoked'
+          : ephemeralMismatch
+            ? 'session_secret_missing'
+            : 'session_expired',
+        message: revoked
+          ? 'Your session has been revoked. Please reconnect your provider API key.'
+          : ephemeralMismatch
+            ? 'Session cookie could not be decrypted because SESSION_SECRET is not set on this server. Add a 32+ character SESSION_SECRET environment variable and redeploy.'
+            : 'Your session has already expired. Please reconnect your provider API key.',
       });
       return;
     }
@@ -1461,7 +1605,7 @@ export async function handleSessionRequest(
         idleExpiresAt: nextPayload.idleExp,
         persistentSecretConfigured,
         callerIdentity,
-        sealedSession: isEmbedded ? sealed : undefined,
+        sealedSession: allowTokenFallback ? sealed : undefined,
       });
     } catch (err) {
       if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
@@ -1473,6 +1617,7 @@ export async function handleSessionRequest(
       }
       if (err instanceof UpstreamVerifyError) {
         if (err.status === 401) {
+          revokeSession(session, readResult.sealedToken);
           res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
         }
         const safeRetryAfter = sanitizeRetryAfterHeader(err.retryAfter);
@@ -1498,6 +1643,10 @@ export async function handleSessionRequest(
     if (!csrfCheck.ok) {
       sendJson(res, 403, { code: 'csrf_rejected', message: csrfCheck.message });
       return;
+    }
+    const readResult = readSessionFromRequest(req);
+    if (readResult.session) {
+      revokeSession(readResult.session, readResult.sealedToken);
     }
     res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
     sendJson(res, 200, {

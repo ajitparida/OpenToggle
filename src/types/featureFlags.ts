@@ -25,6 +25,8 @@ export interface ProviderPreset {
   name: string;
   shortName: string;
   description: string;
+  supportLevel: 'full' | 'experimental';
+  compatibilityNote?: string;
   supportsRegions: boolean;
   defaultBaseUrl: string;
   euBaseUrl?: string;

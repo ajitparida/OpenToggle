@@ -45,6 +45,7 @@ interface WorkspaceContextValue {
   region: ApiRegion;
   providerConfig: ProviderConnectionConfig;
   sessionRestoring: boolean;
+  sessionVersion: number;
   sessionExpiresAt: number | null;
   sessionMaxExpiresAt: number | null;
   sessionIdleExpiresAt: number | null;
@@ -289,10 +290,26 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   const sealedSessionRef = useRef<string | undefined>(undefined);
   // Monotonic generation counter invalidating stale async session verifications after disconnects or newer updates
   const sessionSyncEpochRef = useRef<number>(0);
+  const sessionVersionRef = useRef<number>(0);
+  const projectsReqSeqRef = useRef<number>(0);
   const modeRef = useRef<WorkspaceMode>(mode);
   modeRef.current = mode;
   const healthAbortRef = useRef<AbortController | null>(null);
   const lastHealthCheckedRef = useRef<number>(0);
+
+  const bumpSessionNamespace = useCallback(
+    (nextMode: WorkspaceMode, nextProvider: ProviderConnectionConfig) => {
+      const nextVer = sessionVersionRef.current + 1;
+      sessionVersionRef.current = nextVer;
+      projectsReqSeqRef.current += 1;
+      queryCache.setNamespace(
+        `${nextMode}:${nextVer}:${nextProvider.providerId}:${nextProvider.apiBaseUrl}`
+      );
+      setSessionVersion(nextVer);
+      return nextVer;
+    },
+    []
+  );
 
   const postSessionSync = useCallback((msg: SessionSyncMessage) => {
     try {
@@ -323,7 +340,6 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     sessionSyncEpochRef.current += 1;
     modeRef.current = 'sandbox';
     sealedSessionRef.current = undefined;
-    queryCache.clear();
     clientRef.current.updateConfig({
       mode: 'sandbox',
       region: defaultProvider.region,
@@ -341,11 +357,13 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     setRateLimit(null);
     setRecentApiLatencies([]);
     setCallerIdentity(SANDBOX_IDENTITY);
+    setProjects([]);
+    setProjectsLoading(true);
     setSelectedFlagKey(null);
     setActiveProjectKeyState('');
     setActiveEnvKeyState('');
-    setSessionVersion((v) => v + 1);
-  }, [recordApiLatency]);
+    bumpSessionNamespace('sandbox', defaultProvider);
+  }, [recordApiLatency, bumpSessionNamespace]);
 
   const handleSessionExpired = useCallback(
     (details?: { code?: string; message?: string }) => {
@@ -475,7 +493,6 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
               sessionExpiredNotifiedRef.current = false;
               sealedSessionRef.current = info.sealedSession;
               modeRef.current = 'live';
-              queryCache.clear();
               clientRef.current.updateConfig({
                 mode: 'live',
                 region: verifiedProvider.region,
@@ -490,6 +507,11 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
               setProviderConfig(verifiedProvider);
               setRegion(verifiedProvider.region);
               setMode('live');
+              setProjects([]);
+              setProjectsLoading(true);
+              setSelectedFlagKey(null);
+              setActiveProjectKeyState('');
+              setActiveEnvKeyState('');
               setSessionExpiresAt(info.expiresAt ?? data.expiresAt ?? null);
               setSessionMaxExpiresAt(info.maxExpiresAt ?? data.maxExpiresAt ?? null);
               setSessionIdleExpiresAt(info.idleExpiresAt ?? data.idleExpiresAt ?? null);
@@ -499,7 +521,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
               if (info.callerIdentity || safeIdentity) {
                 setCallerIdentity(info.callerIdentity ?? safeIdentity);
               }
-              setSessionVersion((v) => v + 1);
+              bumpSessionNamespace('live', verifiedProvider);
             })
             .catch(() => {
               // Keep sibling embedded tab safely in its current state if verification fails transiently
@@ -512,7 +534,6 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         modeRef.current = 'live';
         sessionExpiredNotifiedRef.current = false;
         sealedSessionRef.current = undefined;
-        queryCache.clear();
         clientRef.current.updateConfig({
           mode: 'live',
           region: nextProvider.region,
@@ -527,6 +548,11 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         setProviderConfig(nextProvider);
         setRegion(nextProvider.region);
         setMode('live');
+        setProjects([]);
+        setProjectsLoading(true);
+        setSelectedFlagKey(null);
+        setActiveProjectKeyState('');
+        setActiveEnvKeyState('');
         setSessionExpiresAt(data.expiresAt);
         setSessionMaxExpiresAt(data.maxExpiresAt);
         setSessionIdleExpiresAt(data.idleExpiresAt);
@@ -534,7 +560,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         if (safeIdentity) {
           setCallerIdentity(safeIdentity);
         }
-        setSessionVersion((v) => v + 1);
+        bumpSessionNamespace('live', nextProvider);
       }
     };
 
@@ -545,7 +571,14 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         broadcastChannelRef.current = null;
       }
     };
-  }, [resetToSandboxLocal, handleSessionExpired, handleSessionRefreshed, recordApiLatency, pushToast]);
+  }, [
+    resetToSandboxLocal,
+    bumpSessionNamespace,
+    handleSessionExpired,
+    handleSessionRefreshed,
+    recordApiLatency,
+    pushToast,
+  ]);
 
   // Restore server-encrypted HttpOnly cookie session automatically on startup
   useEffect(() => {
@@ -577,11 +610,14 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
           setProviderConfig(restoredProvider);
           setRegion(restoredProvider.region);
           setMode('live');
+          setProjects([]);
+          setProjectsLoading(true);
           setSessionExpiresAt(info.expiresAt ?? null);
           setSessionMaxExpiresAt(info.maxExpiresAt ?? null);
           setSessionIdleExpiresAt(info.idleExpiresAt ?? null);
           setSessionRememberDays(info.rememberDays ?? DEFAULT_REMEMBER_DAYS);
           setCallerIdentity(info.callerIdentity ?? { tokenName: 'Connected API Key' });
+          bumpSessionNamespace('live', restoredProvider);
         } else if (
           info.reason === 'revoked' ||
           info.reason === 'expired' ||
@@ -613,7 +649,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [handleSessionExpired, handleSessionRefreshed, recordApiLatency, pushToast]);
+  }, [bumpSessionNamespace, handleSessionExpired, handleSessionRefreshed, recordApiLatency, pushToast]);
 
   const checkApiHealthNow = useCallback(async () => {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -838,10 +874,12 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshProjects = useCallback(async () => {
+    const reqSeq = ++projectsReqSeqRef.current;
     setProjectsLoading(true);
     setProjectsError(null);
     try {
       const list = await clientRef.current.listProjects();
+      if (reqSeq !== projectsReqSeqRef.current) return;
       setProjects(list);
       setActiveProjectKeyState((prevProjKey) => {
         const existingProj = list.find((p) => p.key === prevProjKey);
@@ -856,11 +894,14 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
         return chosenProj.key;
       });
     } catch (err) {
+      if (reqSeq !== projectsReqSeqRef.current) return;
       const msg = err instanceof Error ? err.message : 'Failed to load projects.';
       setProjectsError(msg);
       pushToast({ type: 'error', title: 'Failed to load projects', description: msg });
     } finally {
-      setProjectsLoading(false);
+      if (reqSeq === projectsReqSeqRef.current) {
+        setProjectsLoading(false);
+      }
     }
   }, [pushToast]);
 
@@ -923,7 +964,6 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       modeRef.current = 'live';
       sessionExpiredNotifiedRef.current = false;
       sealedSessionRef.current = sessionInfo.sealedSession;
-      queryCache.clear();
       clientRef.current.updateConfig({
         mode: 'live',
         region: resolvedProvider.region,
@@ -946,10 +986,12 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       setSessionRememberDays(resolvedRememberDays);
       setPersistentSecretConfigured(sessionInfo.persistentSecretConfigured);
       setCallerIdentity(resolvedIdentity);
+      setProjects([]);
+      setProjectsLoading(true);
       setSelectedFlagKey(null);
       setActiveProjectKeyState('');
       setActiveEnvKeyState('');
-      setSessionVersion((v) => v + 1);
+      bumpSessionNamespace('live', resolvedProvider);
 
       postSessionSync({
         type: 'SESSION_UPDATED',
@@ -976,7 +1018,14 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
           : durationSummary,
       });
     },
-    [handleSessionExpired, handleSessionRefreshed, recordApiLatency, postSessionSync, pushToast]
+    [
+      bumpSessionNamespace,
+      handleSessionExpired,
+      handleSessionRefreshed,
+      recordApiLatency,
+      postSessionSync,
+      pushToast,
+    ]
   );
 
   const extendLiveSession = useCallback(
@@ -1188,6 +1237,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       region,
       providerConfig,
       sessionRestoring,
+      sessionVersion,
       sessionExpiresAt,
       sessionMaxExpiresAt,
       sessionIdleExpiresAt,
@@ -1251,6 +1301,7 @@ function WorkspaceProviderInner({ children }: { children: React.ReactNode }) {
       region,
       providerConfig,
       sessionRestoring,
+      sessionVersion,
       sessionExpiresAt,
       sessionMaxExpiresAt,
       sessionIdleExpiresAt,

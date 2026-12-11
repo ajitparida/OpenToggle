@@ -618,11 +618,15 @@ const value = client.getBooleanValue('your-flag-key', false);`;
                           <span className="text-xs font-semibold leading-tight truncate">
                             {preset.name}
                           </span>
-                          {isDefault && (
+                          {isDefault ? (
                             <span className="text-[9.5px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400 shrink-0">
                               Default
                             </span>
-                          )}
+                          ) : preset.supportLevel === 'experimental' ? (
+                            <span className="text-[9.5px] font-medium uppercase tracking-wide text-amber-700 dark:text-amber-400 shrink-0">
+                              Experimental
+                            </span>
+                          ) : null}
                         </div>
                         <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400 truncate mt-0.5">
                           {preset.defaultBaseUrl ? formatHost(preset.defaultBaseUrl) : 'Custom HTTPS URL'}
@@ -634,6 +638,15 @@ const value = client.getBooleanValue('your-flag-key', false);`;
                 <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
                   {activePreset.description}
                 </p>
+                {activePreset.supportLevel === 'experimental' && activePreset.compatibilityNote && (
+                  <div
+                    role="note"
+                    className="mt-2 p-2.5 rounded-lg border border-amber-300 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/40 text-[11px] text-amber-950 dark:text-amber-200 flex items-start gap-2"
+                  >
+                    <Info className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <span className="leading-snug">{activePreset.compatibilityNote}</span>
+                  </div>
+                )}
               </div>
 
               {/* Optional Region Selector for multi-region presets */}

@@ -85,6 +85,8 @@ export function FlagDetailView() {
   const {
     mode,
     region,
+    providerConfig,
+    sessionVersion,
     client,
     activeProject,
     activeProjectKey,
@@ -220,7 +222,19 @@ export function FlagDetailView() {
         setLoading(false);
       }
     }
-  }, [client, mode, region, activeProjectKey, projectsLoading, selectedFlagKey, pinnedEnvKeys, activeEnvKey]);
+  }, [
+    client,
+    mode,
+    region,
+    providerConfig.providerId,
+    providerConfig.apiBaseUrl,
+    sessionVersion,
+    activeProjectKey,
+    projectsLoading,
+    selectedFlagKey,
+    pinnedEnvKeys,
+    activeEnvKey,
+  ]);
 
   useEffect(() => {
     void loadFlag();

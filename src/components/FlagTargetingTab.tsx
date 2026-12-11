@@ -431,12 +431,27 @@ export function FlagTargetingTab({
 
   const handleReviewAndSave = () => {
     if (!activeProject || !activeEnvironment || rolloutError || jsonError) return;
-    const { changesSummary, instructions } = diffFlagEnvironmentConfig(
-      flag,
-      originalConfig,
-      draft,
-      mode === 'live'
-    );
+    let diffResult: ReturnType<typeof diffFlagEnvironmentConfig>;
+    try {
+      diffResult = diffFlagEnvironmentConfig(
+        flag,
+        originalConfig,
+        draft,
+        mode === 'live',
+        allFlags
+      );
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'Unable to prepare targeting patch',
+        description:
+          err instanceof Error
+            ? err.message
+            : 'Could not resolve prerequisite flag variation IDs.',
+      });
+      return;
+    }
+    const { changesSummary, instructions } = diffResult;
     if (instructions.length === 0) return;
 
     requestReviewAndSave({

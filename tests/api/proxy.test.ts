@@ -267,7 +267,9 @@ describe('api/proxy', () => {
     expect(r302.res.statusCode).toBe(502);
     expect(r302.getJson().code).toBe('unexpected_redirect');
 
-    // 5. Upstream 401 HTML -> clears cookie & returns formatted JSON
+    // 5. Upstream 401 HTML -> revokes session, clears cookie & returns formatted JSON
+    const revokePayload = createSessionPayload('api-live-html-401', buildDefaultServerProviderConfig('rest-v2', 'us'), 1);
+    const revokeCookie = `${DEV_SESSION_COOKIE_NAME}=${sealSession(revokePayload)}`;
     fetchSpy.mockResolvedValueOnce(
       new Response('<html><body>Unauthorized</body></html>', {
         status: 401,
@@ -275,7 +277,13 @@ describe('api/proxy', () => {
       })
     );
     const r401Html = makeProxyRes();
-    await proxyHandler(makeProxyReq({ url: '/api/provider/projects', headers: authHeaders() }), r401Html.res);
+    await proxyHandler(
+      makeProxyReq({
+        url: '/api/provider/projects',
+        headers: { ...authHeaders(), cookie: revokeCookie },
+      }),
+      r401Html.res
+    );
     expect(r401Html.res.statusCode).toBe(401);
     expect(r401Html.headers['set-cookie']).toBeDefined();
     expect(r401Html.getJson().code).toBe('unauthorized');
@@ -296,8 +304,34 @@ describe('api/proxy', () => {
     expect(rNetErr.res.statusCode).toBe(502);
     expect(rNetErr.getJson().message).not.toContain('secret99999');
 
-    // 8. PATCH with application/json-patch+json + embedded refresh header
+    // 8. PATCH with application/json-patch+json + embedded refresh header (requires ALLOW_EMBEDDED_TOKEN_FALLBACK=true)
     process.env.ALLOW_EMBEDDED_IFRAME = 'true';
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ key: 'flag1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    );
+    const rEmbNoFallback = makeProxyRes();
+    await proxyHandler(
+      makeProxyReq({
+        method: 'PATCH',
+        url: '/api/provider/flags/proj1/flag1',
+        headers: {
+          origin: 'http://localhost:3000',
+          [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+          cookie: staleCookie,
+          'sec-fetch-dest': 'iframe',
+          'content-type': 'application/json-patch+json',
+        },
+        body: [{ op: 'replace', path: '/name', value: 'New' }],
+      }),
+      rEmbNoFallback.res
+    );
+    expect(rEmbNoFallback.res.statusCode).toBe(200);
+    expect(rEmbNoFallback.headers['x-ft-session-refresh']).toBeUndefined();
+
+    process.env.ALLOW_EMBEDDED_TOKEN_FALLBACK = 'true';
     fetchSpy.mockResolvedValueOnce(
       new Response(JSON.stringify({ key: 'flag1' }), {
         status: 200,
@@ -322,6 +356,7 @@ describe('api/proxy', () => {
     );
     expect(rEmb.res.statusCode).toBe(200);
     expect(rEmb.headers['x-ft-session-refresh']).toBeDefined();
+    delete process.env.ALLOW_EMBEDDED_TOKEN_FALLBACK;
     delete process.env.ALLOW_EMBEDDED_IFRAME;
 
     // 9. Oversized request body -> 413 payload_too_large
@@ -467,5 +502,51 @@ describe('api/proxy', () => {
     expect(rExpressOverride.headers['x-ratelimit-global-remaining']).toBeUndefined();
     expect(rExpressOverride.headers['x-ratelimit-route-remaining']).toBe('42');
     expect(rExpressOverride.headers['retry-after']).toBeUndefined();
+  });
+
+  it('revokes session server-side on upstream 401 so replayed cookie is blocked immediately (M2)', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const provider = buildDefaultServerProviderConfig('rest-v2', 'us');
+    const payload = createSessionPayload('api-proxy-401-revoke', provider, 1);
+    const cookie = `${DEV_SESSION_COOKIE_NAME}=${sealSession(payload)}`;
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ code: 'unauthorized', message: 'Token revoked' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+      })
+    );
+
+    const rFirst = makeProxyRes();
+    await proxyHandler(
+      makeProxyReq({
+        url: '/api/provider/projects',
+        headers: {
+          origin: 'http://localhost:3000',
+          [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+          cookie,
+        },
+      }),
+      rFirst.res
+    );
+    expect(rFirst.res.statusCode).toBe(401);
+
+    // Replaying the same cookie MUST be rejected locally with session_revoked (zero upstream fetches)
+    const fetchCount = fetchSpy.mock.calls.length;
+    const rReplay = makeProxyRes();
+    await proxyHandler(
+      makeProxyReq({
+        url: '/api/provider/projects',
+        headers: {
+          origin: 'http://localhost:3000',
+          [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
+          cookie,
+        },
+      }),
+      rReplay.res
+    );
+    expect(rReplay.res.statusCode).toBe(401);
+    expect(rReplay.getJson().code).toBe('session_revoked');
+    expect(fetchSpy.mock.calls.length).toBe(fetchCount);
   });
 });

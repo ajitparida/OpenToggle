@@ -1,11 +1,12 @@
 # Feature Toggle Console
 
-A React + Express + Vercel Serverless feature toggle management console supporting configurable REST API providers (**LaunchDarkly / Standard REST v2**, **Flagsmith**, **Unleash**, **GrowthBook**, **Split / Harness FME**, or any custom HTTPS flag provider) through a hardened server-side proxy, plus an interactive local Sandbox mode.
+A React + Express + Vercel Serverless feature toggle management console built for **LaunchDarkly REST API v2** (and LaunchDarkly-compatible custom HTTPS gateways), with experimental connection presets (**Flagsmith**, **Unleash**, **GrowthBook**, **Split / Harness FME**) through a hardened server-side proxy, plus an interactive local Sandbox mode.
 
 ## Features
 
-- **Multi-Provider API Configuration**
-  - Connect to built-in provider presets (**Standard REST v2 / LaunchDarkly**, **Flagsmith**, **Unleash**, **GrowthBook**, **Split / Harness FME**) or configure a **Custom Provider** with any public HTTPS API Base URL, path prefix, authentication header (`Authorization`, `X-API-Key`, `Api-Key`, `X-Auth-Token`), auth scheme (`Raw`, `Bearer`, `Token`, `Api-Key`), and optional API version header.
+- **Provider API Configuration**
+  - **Full Support**: **LaunchDarkly REST API v2** (US & EU regions, semantic patch targeting, segments, contexts, audit logs) and **Custom Provider** endpoints implementing LaunchDarkly REST v2 schemas with custom HTTPS base URL, path prefix, auth header (`Authorization`, `X-API-Key`, `Api-Key`, `X-Auth-Token`), auth scheme (`Raw`, `Bearer`, `Token`, `Api-Key`), and optional API version header.
+  - **Experimental Connection Presets**: Built-in URL and authentication header presets for **Flagsmith**, **Unleash**, **GrowthBook**, and **Split / Harness FME** (note: flag CRUD, targeting rules, and semantic patch workflows speak LaunchDarkly REST API v2 paths and schemas, so non-LaunchDarkly backends require an LD-compatible adapter/gateway for full console operations).
   - Backwards-compatible proxy routes (`/api/provider/*` and legacy `/api/ld/*`) and automatic session cookie upgrades (`v2` -> `v3`) ensure existing integrations keep working seamlessly.
 - **Flags Matrix, Sparklines & Pin Environment Menu**
   - Starts with your project's first environment pinned for fast initial loading.
@@ -45,18 +46,19 @@ A React + Express + Vercel Serverless feature toggle management console supporti
 | Environment | Cookie Name | Attributes | Rationale |
 | --- | --- | --- | --- |
 | **Production HTTPS** (top-level, e.g. Vercel) | `__Secure-ft_console_session` | `Path=/; HttpOnly; Secure; SameSite=Lax` | Prevents cross-site cookie attachment by default while preserving top-level navigation. |
-| **Embedded Iframe Preview** (cross-site HTTPS) | `__Secure-ft_console_session` | `Path=/; HttpOnly; Secure; SameSite=None; Partitioned` | Required for third-party iframe previews (CHIPS partitioned cookie); pairs with an in-memory sealed header fallback (`X-FT-Session`) when iframes block cookies. |
+| **Embedded Iframe Preview** (cross-site HTTPS) | `__Secure-ft_console_session` | `Path=/; HttpOnly; Secure; SameSite=None; Partitioned` | Uses browser-enforced `Sec-Fetch-Dest: iframe` for partitioned cookies; the in-memory sealed header fallback (`X-FT-Session`) is restricted to AI Studio previews or explicit `ALLOW_EMBEDDED_TOKEN_FALLBACK=true`. |
 | **Local HTTP Development** (`localhost`) | `ft_console_session` | `Path=/; HttpOnly; SameSite=Lax` | Browsers reject `Secure` and `__Secure-` cookies over plain HTTP. |
 
 ### Proxy, CSRF & Transport Hardening (`/api/provider/*` & `/api/session`)
 
 - **Same-Origin & CSRF Protection**: All cookie-authenticated routes (`/api/session` and `/api/provider/*`, including `GET`) require the custom header `X-Requested-With: ft-console`, verify `Origin` (or `Referer` fallback) against the server host and HTTPS scheme, and reject `Sec-Fetch-Site: cross-site` outside explicitly allowed embedded previews.
+- **Session Revocation & Serverless Secret Enforcement**: Every `v3` session carries a unique `jti` identifier. Signing out (`DELETE /api/session`) or receiving an upstream `401` revokes that `jti` in a bounded server-side revocation store so replayed session tokens are rejected on the active server instance (for multi-instance serverless revocation, back this with a shared store such as Redis). On Vercel (`VERCEL=1`) or when `REQUIRE_PERSISTENT_SESSION_SECRET=true`, `POST /api/session` fails closed with `503 session_secret_missing` unless `SESSION_SECRET` (16+ chars) is configured.
 - **DNS-Pinned Outbound Connections & URL Validation**: Configurable provider URLs must use `https://`, resolve to public routable IPv4/IPv6 addresses (blocking loopback, RFC1918 private networks, CGNAT, link-local/cloud metadata ranges, 6to4/mapped private ranges, IP literals, and non-standard ports), and pin the validated IP directly onto the `node:https` socket (`pinnedHttpsFetch`) while preserving TLS hostname verification and SNI (`servername`) so DNS rebinding cannot redirect outbound traffic. Automatic redirects are disabled (`redirect: 'manual'`).
 - **Strict Provider Validation, Path Allowlist & Header Pinning**: `validateProviderConfigInput` explicitly rejects unknown provider IDs and invalid authentication headers/schemes instead of silently falling back. `/api/provider/*` (and backwards-compatible `/api/ld/*`) only permits allowed feature flag management API routes, rejects path traversal, single-dot segments, and encoded URL tricks, re-validates the post-normalization URL path, clamps query parameters (`segments <= 50`, `auditlog <= 20`), and binds upstream host resolution strictly to the server-sealed session.
 - **Zero Token Broadcast**: `BroadcastChannel` (`ft_console_session_sync`) synchronizes session metadata and disconnect events across tabs without ever broadcasting `sealedSession` tokens; sibling tabs authenticate via the shared `HttpOnly` cookie jar.
-- **Rate Limiting & Payload Caps**: Sliding-window per-IP rate limits with bounded IP map pruning protect `POST /api/session`, `PATCH /api/session`, and `/api/provider/*` (returning `429` + `Retry-After`). Request JSON bodies are capped at `2MB` (`413`) and upstream proxy responses are streamed with a strict `10MB` cap (`502`).
+- **Rate Limiting & Payload Caps**: Sliding-window per-IP rate limits (using `X-Vercel-Forwarded-For` on Vercel or the rightmost `X-Forwarded-For` hop behind trusted proxies, never spoofable `X-Real-IP`) with strict LRU cap eviction protect `POST /api/session`, `PATCH /api/session`, and `/api/provider/*` (returning `429` + `Retry-After`). Request JSON bodies are capped at `2MB` (`413`) and upstream proxy responses are streamed with a strict `10MB` cap (`502`).
 - **Security Headers & Credential-Free Logs**: Express (`server.ts`) and Vercel (`vercel.ts`) share `api/_lib/securityHeaders.ts` to enforce `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, `Cache-Control: no-store, private` on `/api/*`, production `Strict-Transport-Security`, and a strict `Content-Security-Policy`. Framing is **denied by default** (`X-Frame-Options: DENY` and `frame-ancestors 'none'`). `Authorization`, `X-API-Key`, `Cookie`, and session headers are never logged; error messages are sanitized against credential patterns and non-JSON HTML upstream errors are safely formatted.
-- **Distinct Status Handling**: Only **`401 Unauthorized`** clears the session cookie and forces disconnect. **`403 Forbidden`** (insufficient permissions) and **`429 Too Many Requests`** (rate limited) preserve the active session and surface clear feedback.
+- **Distinct Status Handling**: Only **`401 Unauthorized`** revokes and clears the session cookie and forces disconnect. **`403 Forbidden`** (insufficient permissions) and **`429 Too Many Requests`** (rate limited) preserve the active session and surface clear feedback.
 
 ### Deployment-Aware Framing Policy (Vercel & Express)
 
@@ -72,12 +74,14 @@ See `.env.example` for all supported variables:
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `SESSION_SECRET` | Recommended (Prod) | 32+ random bytes (`openssl rand -base64 32`) derived via HKDF-SHA256 to seal session cookies across restarts/cold starts. |
+| `SESSION_SECRET` | Required (Vercel / Prod) | 32+ random bytes (`openssl rand -base64 32`) derived via HKDF-SHA256 to seal session cookies across restarts/cold starts. Enforced (`503`) on `VERCEL=1` or when `REQUIRE_PERSISTENT_SESSION_SECRET=true`. |
+| `REQUIRE_PERSISTENT_SESSION_SECRET` | Optional | Set to `true` on non-Vercel production servers to fail closed (`503`) if `SESSION_SECRET` is missing. |
 | `SESSION_SECRET_KID` | Optional | Key identifier for `SESSION_SECRET` (defaults to `k1`). Bump on rotation. |
 | `SESSION_SECRET_PREVIOUS` | Optional | Previous secret accepted during zero-downtime key rotation (auto re-seals under primary key). |
 | `SESSION_SECRET_PREVIOUS_KID` | Optional | Optional key identifier for `SESSION_SECRET_PREVIOUS`. |
 | `TRUST_PROXY` | Optional | Set to `true` **only** when self-hosting behind a trusted reverse proxy (nginx, ALB, Caddy) that rewrites `X-Forwarded-Proto` and `X-Forwarded-For`. |
 | `ALLOW_EMBEDDED_IFRAME` | Optional | Set to `true` (paired with `ALLOWED_FRAME_ANCESTORS`) only if intentionally embedding production builds in trusted cross-site HTTPS iframes. |
+| `ALLOW_EMBEDDED_TOKEN_FALLBACK` | Optional | Set to `true` alongside `ALLOW_EMBEDDED_IFRAME=true` only when embedded browsers block partitioned cookies and require the in-memory `X-FT-Session` fallback. |
 | `ALLOWED_FRAME_ANCESTORS` | Optional | Comma- or space-separated list of explicit trusted `https://` parent origins for CSP `frame-ancestors` (required when `ALLOW_EMBEDDED_IFRAME=true` on Express & Vercel; redeploy Vercel after changes). |
 | `FLAG_API_US_BASE_URL` / `FLAG_API_EU_BASE_URL` | Optional | Server-side HTTPS default base URL overrides for US/EU REST v2 presets. |
 | `VITE_FLAG_API_US_URL` / `VITE_FLAG_API_EU_URL` | Optional | Client-side HTTPS default base URL overrides for US/EU REST v2 presets. |

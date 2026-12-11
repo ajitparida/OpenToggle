@@ -12,6 +12,7 @@ import {
   checkSessionPatchRateLimit,
   checkSessionPostRateLimit,
   clampProviderQueryParams,
+  CLIENT_CONTEXT_HEADER,
   CLIENT_CSRF_HEADER,
   CLIENT_CSRF_VALUE,
   computeEffectiveExpiry,
@@ -23,13 +24,18 @@ import {
   isAllowedProviderPath,
   isEmbeddedPreviewRequest,
   isHttpsRequest,
+  isPersistentSecretRequired,
+  isSealedTokenFallbackAllowed,
+  isSessionRevoked,
   isUnsafeProxyPath,
   isValidApiKeyFormat,
+  MAX_RATE_LIMIT_IPS,
   normalizeDurationDays,
   parseCookieValue,
   parseExtendDurationDays,
   readRawRequestBody,
   readSessionFromRequest,
+  revokeSession,
   sanitizeErrorMessage,
   sanitizeRetryAfterHeader,
   SEALED_SESSION_HEADER,
@@ -286,8 +292,31 @@ describe('api/_lib/sessionCrypto', () => {
       expect(isHttpsRequest(req)).toBe(true);
       expect(getClientIp(req)).toBe('1.2.3.4');
 
+      // M3: Spoofed X-Real-IP must be ignored in favor of rightmost X-Forwarded-For hop
+      const spoofedRealIpReq = makeReq({
+        headers: {
+          'x-real-ip': '198.51.100.99',
+          'x-forwarded-for': '203.0.113.10, 198.51.100.42',
+        },
+        ip: '127.0.0.1',
+      });
+      expect(getClientIp(spoofedRealIpReq)).toBe('198.51.100.42');
+
       process.env.ALLOW_EMBEDDED_IFRAME = 'true';
       expect(isEmbeddedPreviewRequest(makeReq({ headers: { 'sec-fetch-dest': 'iframe' } }))).toBe(true);
+      // M1: Spoofed client context headers must NOT enable embedded mode or sealed token fallback
+      expect(
+        isEmbeddedPreviewRequest(makeReq({ headers: { [CLIENT_CONTEXT_HEADER]: 'embedded' } }))
+      ).toBe(false);
+      expect(
+        isSealedTokenFallbackAllowed(makeReq({ headers: { 'sec-fetch-dest': 'iframe' } }))
+      ).toBe(false);
+      process.env.ALLOW_EMBEDDED_TOKEN_FALLBACK = 'true';
+      expect(
+        isSealedTokenFallbackAllowed(makeReq({ headers: { 'sec-fetch-dest': 'iframe' } }))
+      ).toBe(true);
+      delete process.env.ALLOW_EMBEDDED_TOKEN_FALLBACK;
+      delete process.env.ALLOW_EMBEDDED_IFRAME;
     });
 
     it('enforces CSRF header, Origin, Referer, and Sec-Fetch-Site rules', () => {
@@ -465,11 +494,14 @@ describe('api/_lib/sessionCrypto', () => {
       );
       expect(rGetValid.getJson().connected).toBe(true);
 
-      // GET when upstream returns 401 -> revoked & clears cookie
+      // GET when upstream returns 401 -> revokes session & clears cookie
+      const revGetCookie = `${DEV_SESSION_COOKIE_NAME}=${sealSession(
+        createSessionPayload('api-get-401-token', buildDefaultServerProviderConfig('rest-v2', 'us'), 1)
+      )}`;
       vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('revoked', { status: 401 }));
       const rRevoked = makeRes();
       await handleSessionRequest(
-        makeReq({ method: 'GET', headers: { ...SAME_ORIGIN_HEADERS, cookie: cookiePair } }),
+        makeReq({ method: 'GET', headers: { ...SAME_ORIGIN_HEADERS, cookie: revGetCookie } }),
         rRevoked.res
       );
       expect(rRevoked.getJson()).toMatchObject({ connected: false, reason: 'revoked' });
@@ -502,7 +534,7 @@ describe('api/_lib/sessionCrypto', () => {
       );
       expect(rBadDur.res.statusCode).toBe(400);
 
-      // Embedded header fallback works when ALLOW_EMBEDDED_IFRAME=true and iframe signal header is present
+      // M1: Embedded header fallback is rejected with ALLOW_EMBEDDED_IFRAME alone and requires explicit opt-in
       process.env.ALLOW_EMBEDDED_IFRAME = 'true';
       const embeddedPayload = createSessionPayload(
         'api-embedded-123456',
@@ -510,12 +542,26 @@ describe('api/_lib/sessionCrypto', () => {
         1
       );
       const embeddedSealed = sealSession(embeddedPayload);
+      const blockedRead = readSessionFromRequest(
+        makeReq({
+          headers: {
+            [SEALED_SESSION_HEADER]: embeddedSealed,
+            'sec-fetch-dest': 'iframe',
+            [CLIENT_CONTEXT_HEADER]: 'embedded',
+          },
+        })
+      );
+      expect(blockedRead.session).toBeNull();
+
+      process.env.ALLOW_EMBEDDED_TOKEN_FALLBACK = 'true';
       const embeddedRead = readSessionFromRequest(
         makeReq({ headers: { [SEALED_SESSION_HEADER]: embeddedSealed, 'sec-fetch-dest': 'iframe' } })
       );
       expect(embeddedRead.session?.apiKey).toBe('api-embedded-123456');
+      delete process.env.ALLOW_EMBEDDED_TOKEN_FALLBACK;
+      delete process.env.ALLOW_EMBEDDED_IFRAME;
 
-      // DELETE -> clears cookie
+      // DELETE -> clears cookie and revokes session server-side
       const rDel = makeRes();
       await handleSessionRequest(makeReq({ method: 'DELETE', headers: SAME_ORIGIN_HEADERS }), rDel.res);
       expect(rDel.res.statusCode).toBe(200);
@@ -778,14 +824,17 @@ describe('api/_lib/sessionCrypto', () => {
       );
       expect(rPatchBadJson.res.statusCode).toBe(400);
 
-      // PATCH upstream 401 -> clears cookie, 429 -> Retry-After, network error -> 502
+      // PATCH upstream 401 -> revokes & clears cookie, 429 -> Retry-After, network error -> 502
+      const patch401Cookie = `${DEV_SESSION_COOKIE_NAME}=${sealSession(
+        createSessionPayload('api-patch-401-token', buildDefaultServerProviderConfig('rest-v2', 'us'), 7)
+      )}`;
       vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('denied', { status: 401 }));
       const rPatch401 = makeRes();
       await handleSessionRequest(
         makeReq({
           method: 'PATCH',
           ip: '198.51.100.225',
-          headers: { ...SAME_ORIGIN_HEADERS, cookie: validCookie },
+          headers: { ...SAME_ORIGIN_HEADERS, cookie: patch401Cookie },
           body: { rememberDays: 7 },
         }),
         rPatch401.res
@@ -915,6 +964,129 @@ describe('api/_lib/sessionCrypto', () => {
         status: 502,
         code: 'unexpected_redirect',
       });
+    });
+
+    it('revokes sessions server-side on DELETE and upstream 401 so replayed tokens are rejected (M2)', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      fetchSpy.mockResolvedValueOnce(
+        new Response(JSON.stringify({ email: 'rev@acme.io' }), { status: 200 })
+      );
+
+      // 1. Mint a live session via POST /api/session
+      const rPost = makeRes();
+      await handleSessionRequest(
+        makeReq({
+          method: 'POST',
+          ip: '198.51.100.241',
+          headers: SAME_ORIGIN_HEADERS,
+          body: {
+            apiKey: 'api-revoke-test-token',
+            provider: { providerId: 'rest-v2', region: 'us' },
+            rememberDays: 7,
+          },
+        }),
+        rPost.res
+      );
+      expect(rPost.res.statusCode).toBe(200);
+      const cookiePair = String(rPost.headers['set-cookie']).split(';')[0];
+
+      // 2. Disconnect via DELETE /api/session
+      const rDel = makeRes();
+      await handleSessionRequest(
+        makeReq({
+          method: 'DELETE',
+          headers: { ...SAME_ORIGIN_HEADERS, cookie: cookiePair },
+        }),
+        rDel.res
+      );
+      expect(rDel.res.statusCode).toBe(200);
+
+      // 3. Replaying the copied cookie against GET /api/session is rejected immediately without calling upstream
+      const fetchCallsBeforeReplay = fetchSpy.mock.calls.length;
+      const rReplayGet = makeRes();
+      await handleSessionRequest(
+        makeReq({
+          method: 'GET',
+          headers: { ...SAME_ORIGIN_HEADERS, cookie: cookiePair },
+        }),
+        rReplayGet.res
+      );
+      expect(rReplayGet.getJson()).toMatchObject({ connected: false, reason: 'revoked' });
+      expect(fetchSpy.mock.calls.length).toBe(fetchCallsBeforeReplay);
+
+      // 4. Replaying the copied cookie against PATCH /api/session returns 401 session_revoked
+      const rReplayPatch = makeRes();
+      await handleSessionRequest(
+        makeReq({
+          method: 'PATCH',
+          ip: '198.51.100.242',
+          headers: { ...SAME_ORIGIN_HEADERS, cookie: cookiePair },
+          body: { rememberDays: 7 },
+        }),
+        rReplayPatch.res
+      );
+      expect(rReplayPatch.res.statusCode).toBe(401);
+      expect(rReplayPatch.getJson().code).toBe('session_revoked');
+
+      // 5. Direct revokeSession / isSessionRevoked helper check
+      const p = createSessionPayload('api-direct-rev', buildDefaultServerProviderConfig('rest-v2', 'us'), 1);
+      expect(p.jti).toBeTruthy();
+      expect(isSessionRevoked(p)).toBe(false);
+      revokeSession(p);
+      expect(isSessionRevoked(p)).toBe(true);
+    });
+
+    it('refuses to mint live sessions on Vercel / strict serverless when SESSION_SECRET is missing (M5)', async () => {
+      const prevSecret = process.env.SESSION_SECRET;
+      const prevVercel = process.env.VERCEL;
+      delete process.env.SESSION_SECRET;
+      process.env.VERCEL = '1';
+
+      try {
+        expect(isPersistentSecretRequired()).toBe(true);
+        const fetchSpy = vi.spyOn(globalThis, 'fetch');
+        const r503 = makeRes();
+        await handleSessionRequest(
+          makeReq({
+            method: 'POST',
+            ip: '198.51.100.245',
+            headers: {
+              ...SAME_ORIGIN_HEADERS,
+              origin: 'https://localhost:3000',
+            },
+            body: {
+              apiKey: 'api-vercel-nosecret',
+              provider: { providerId: 'rest-v2', region: 'us' },
+              rememberDays: 1,
+            },
+          }),
+          r503.res
+        );
+        expect(r503.res.statusCode).toBe(503);
+        expect(r503.getJson().code).toBe('session_secret_missing');
+        expect(fetchSpy).not.toHaveBeenCalled();
+      } finally {
+        if (prevSecret === undefined) delete process.env.SESSION_SECRET;
+        else process.env.SESSION_SECRET = prevSecret;
+        if (prevVercel === undefined) delete process.env.VERCEL;
+        else process.env.VERCEL = prevVercel;
+      }
+    });
+
+    it('evicts oldest active IP entries when rate-limit map exceeds MAX_RATE_LIMIT_IPS (M4)', () => {
+      // Saturate a sentinel IP up to the limit, then flood > MAX_RATE_LIMIT_IPS distinct active IPs
+      const sentinelIp = '10.250.0.1';
+      for (let i = 0; i < 8; i++) {
+        expect(checkSessionPostRateLimit(makeReq({ ip: sentinelIp })).allowed).toBe(true);
+      }
+      expect(checkSessionPostRateLimit(makeReq({ ip: sentinelIp })).allowed).toBe(false);
+
+      // Flood active unique IPs past MAX_RATE_LIMIT_IPS so LRU eviction drops the oldest buckets
+      for (let i = 0; i < MAX_RATE_LIMIT_IPS + 25; i++) {
+        checkSessionPostRateLimit(makeReq({ ip: `10.251.${Math.floor(i / 250)}.${(i % 250) + 1}` }));
+      }
+      // Sentinel IP was evicted to keep memory strictly bounded
+      expect(checkSessionPostRateLimit(makeReq({ ip: sentinelIp })).allowed).toBe(true);
     });
   });
 });

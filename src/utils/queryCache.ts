@@ -8,13 +8,35 @@ const MAX_CACHE_ENTRIES = 120;
 class InMemoryQueryCache {
   private entries = new Map<string, CacheEntry<unknown>>();
   private inFlight = new Map<string, Promise<unknown>>();
+  private generation = 0;
+  private namespace = 'default';
+
+  private scopedKey(key: string): string {
+    return `${this.namespace}::${key}`;
+  }
+
+  getNamespace(): string {
+    return this.namespace;
+  }
+
+  getGeneration(): number {
+    return this.generation;
+  }
+
+  setNamespace(nextNamespace: string): void {
+    const normalized = nextNamespace.trim() || 'default';
+    if (normalized === this.namespace) return;
+    this.namespace = normalized;
+    this.clear();
+  }
 
   get<T>(key: string, ttlMs = 30_000): { data: T; isFresh: boolean; fetchedAt: number } | null {
-    const entry = this.entries.get(key);
+    const fullKey = this.scopedKey(key);
+    const entry = this.entries.get(fullKey);
     if (!entry) return null;
     // Touch for LRU ordering
-    this.entries.delete(key);
-    this.entries.set(key, entry);
+    this.entries.delete(fullKey);
+    this.entries.set(fullKey, entry);
     return {
       data: entry.data as T,
       isFresh: Date.now() - entry.fetchedAt < ttlMs,
@@ -23,10 +45,11 @@ class InMemoryQueryCache {
   }
 
   set<T>(key: string, data: T): void {
-    if (this.entries.has(key)) {
-      this.entries.delete(key);
+    const fullKey = this.scopedKey(key);
+    if (this.entries.has(fullKey)) {
+      this.entries.delete(fullKey);
     }
-    this.entries.set(key, { data, fetchedAt: Date.now() });
+    this.entries.set(fullKey, { data, fetchedAt: Date.now() });
     if (this.entries.size > MAX_CACHE_ENTRIES) {
       const oldestKey = this.entries.keys().next().value;
       if (oldestKey !== undefined) {
@@ -36,31 +59,40 @@ class InMemoryQueryCache {
   }
 
   async fetchDeduped<T>(key: string, fetcher: () => Promise<T>): Promise<T> {
-    const existing = this.inFlight.get(key);
+    const fullKey = this.scopedKey(key);
+    const existing = this.inFlight.get(fullKey);
     if (existing) {
       return existing as Promise<T>;
     }
+    const startGeneration = this.generation;
     const promise = fetcher()
       .then((result) => {
-        this.set(key, result);
+        // Refuse to write stale in-flight responses if cache was cleared or namespace changed
+        if (this.generation === startGeneration) {
+          this.set(key, result);
+        }
         return result;
       })
       .finally(() => {
-        this.inFlight.delete(key);
+        if (this.inFlight.get(fullKey) === promise) {
+          this.inFlight.delete(fullKey);
+        }
       });
-    this.inFlight.set(key, promise);
+    this.inFlight.set(fullKey, promise);
     return promise;
   }
 
   invalidatePrefix(prefix: string): void {
+    const scopedPrefix = this.scopedKey(prefix);
     for (const key of this.entries.keys()) {
-      if (key.startsWith(prefix)) {
+      if (key.startsWith(scopedPrefix)) {
         this.entries.delete(key);
       }
     }
   }
 
   clear(): void {
+    this.generation += 1;
     this.entries.clear();
     this.inFlight.clear();
   }

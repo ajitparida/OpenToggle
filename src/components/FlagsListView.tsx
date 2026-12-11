@@ -86,6 +86,8 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
   const {
     mode,
     region,
+    providerConfig,
+    sessionVersion,
     client,
     activeProject,
     activeProjectKey,
@@ -153,27 +155,63 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
   const envSearchInputRef = useRef<HTMLInputElement>(null);
   const loadMoreSentinelRef = useRef<HTMLDivElement>(null);
 
+  const workspaceScope = `${mode}|${sessionVersion}|${providerConfig.providerId}|${providerConfig.apiBaseUrl}`;
+
   // Stale async request guards
   const activeReqSeqRef = useRef(0);
   const archivedReqSeqRef = useRef(0);
   const activityReqSeqRef = useRef(0);
-  const lastActivityVersionRef = useRef<{ projectKey: string; dataVersion: number }>({
+  const lastActivityVersionRef = useRef<{
+    workspaceScope: string;
+    projectKey: string;
+    dataVersion: number;
+  }>({
+    workspaceScope: '',
     projectKey: '',
     dataVersion: -1,
   });
   const activeProjectKeyRef = useRef(activeProjectKey);
   activeProjectKeyRef.current = activeProjectKey;
+  const workspaceScopeRef = useRef(workspaceScope);
+  workspaceScopeRef.current = workspaceScope;
 
-  // Tracks which project + dataVersion + environment keys have been fetched into activeFlags
+  // Tracks which workspace scope + project + dataVersion + environment keys have been fetched into activeFlags
   const loadedContextRef = useRef<{
+    workspaceScope: string;
     projectKey: string;
     dataVersion: number;
     envKeys: Set<string>;
   }>({
+    workspaceScope: '',
     projectKey: '',
     dataVersion: -1,
     envKeys: new Set(),
   });
+
+  // Immediately purge rendered flags & activity whenever mode, session, or provider changes
+  useEffect(() => {
+    activeReqSeqRef.current += 1;
+    archivedReqSeqRef.current += 1;
+    activityReqSeqRef.current += 1;
+    loadedContextRef.current = {
+      workspaceScope: '',
+      projectKey: '',
+      dataVersion: -1,
+      envKeys: new Set(),
+    };
+    lastActivityVersionRef.current = {
+      workspaceScope: '',
+      projectKey: '',
+      dataVersion: -1,
+    };
+    setActiveFlags([]);
+    setArchivedFlags([]);
+    setArchivedLoadedFor('');
+    setFlagActivityMap({});
+    setSelectedKeys({});
+    setError(null);
+    setLoading(true);
+  }, [workspaceScope]);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -240,6 +278,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
       if (!activeProjectKey || envKeysToFetch.length === 0) return;
       const reqSeq = ++activeReqSeqRef.current;
       const targetProjectKey = activeProjectKey;
+      const targetScope = workspaceScope;
       const cacheKey = buildFlagsCacheKey(mode, region, targetProjectKey, envKeysToFetch, false);
 
       const cached = !forceNetwork
@@ -252,6 +291,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
         setLoading(false);
         setError(null);
         loadedContextRef.current = {
+          workspaceScope: targetScope,
           projectKey: targetProjectKey,
           dataVersion,
           envKeys: new Set(envKeysToFetch),
@@ -272,28 +312,33 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
             summary: true,
           })
         );
-        if (reqSeq !== activeReqSeqRef.current || activeProjectKeyRef.current !== targetProjectKey) {
+        if (
+          reqSeq !== activeReqSeqRef.current ||
+          activeProjectKeyRef.current !== targetProjectKey ||
+          workspaceScopeRef.current !== targetScope
+        ) {
           return;
         }
         setActiveFlags(list);
         loadedContextRef.current = {
+          workspaceScope: targetScope,
           projectKey: targetProjectKey,
           dataVersion,
           envKeys: new Set(envKeysToFetch),
         };
       } catch (err) {
-        if (reqSeq !== activeReqSeqRef.current) return;
+        if (reqSeq !== activeReqSeqRef.current || workspaceScopeRef.current !== targetScope) return;
         if (!cached) {
           setError(err instanceof Error ? err.message : 'Unable to fetch feature flags.');
         }
       } finally {
-        if (reqSeq === activeReqSeqRef.current) {
+        if (reqSeq === activeReqSeqRef.current && workspaceScopeRef.current === targetScope) {
           setLoading(false);
           setRevalidating(false);
         }
       }
     },
-    [client, mode, region, activeProjectKey, dataVersion]
+    [client, mode, region, workspaceScope, activeProjectKey, dataVersion]
   );
 
   // Incremental load: fetch ONLY newly pinned environment(s) and merge into existing rows without full reload
@@ -302,6 +347,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
       if (!activeProjectKey || missingEnvs.length === 0) return;
       const startSeq = activeReqSeqRef.current;
       const targetProjectKey = activeProjectKey;
+      const targetScope = workspaceScope;
       setLoadingEnvKeys((prev) => {
         const next = { ...prev };
         for (const k of missingEnvs) next[k] = true;
@@ -317,7 +363,8 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
         );
         if (
           startSeq !== activeReqSeqRef.current ||
-          activeProjectKeyRef.current !== targetProjectKey
+          activeProjectKeyRef.current !== targetProjectKey ||
+          workspaceScopeRef.current !== targetScope
         ) {
           return;
         }
@@ -355,7 +402,8 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
       } catch (err) {
         if (
           startSeq !== activeReqSeqRef.current ||
-          activeProjectKeyRef.current !== targetProjectKey
+          activeProjectKeyRef.current !== targetProjectKey ||
+          workspaceScopeRef.current !== targetScope
         ) {
           return;
         }
@@ -372,7 +420,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
         });
       }
     },
-    [client, mode, region, activeProjectKey, pushToast]
+    [client, mode, region, workspaceScope, activeProjectKey, pushToast]
   );
 
   // Orchestrate initial load (instant SWR hit) vs. incremental column addition
@@ -380,7 +428,9 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
     if (!activeProjectKey || pinnedEnvKeys.length === 0) return;
     const ctx = loadedContextRef.current;
     const needsFullReload =
-      ctx.projectKey !== activeProjectKey || ctx.dataVersion !== dataVersion;
+      ctx.workspaceScope !== workspaceScope ||
+      ctx.projectKey !== activeProjectKey ||
+      ctx.dataVersion !== dataVersion;
 
     if (needsFullReload) {
       setArchivedFlags([]);
@@ -394,6 +444,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
       void loadMissingEnvsIncremental(missing, pinnedEnvKeys);
     }
   }, [
+    workspaceScope,
     activeProjectKey,
     dataVersion,
     pinnedEnvKeys,
@@ -407,7 +458,8 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
       if (!activeProjectKey || pinnedEnvKeys.length === 0) return;
       const reqSeq = ++archivedReqSeqRef.current;
       const targetProjectKey = activeProjectKey;
-      const stateKey = `${targetProjectKey}|${dataVersion}|${pinnedSignature}`;
+      const targetScope = workspaceScope;
+      const stateKey = `${targetScope}|${targetProjectKey}|${dataVersion}|${pinnedSignature}`;
       const cacheKey = buildFlagsCacheKey(mode, region, targetProjectKey, pinnedEnvKeys, true);
 
       const cached = !forceNetwork
@@ -430,33 +482,40 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
             summary: true,
           })
         );
-        if (reqSeq !== archivedReqSeqRef.current || activeProjectKeyRef.current !== targetProjectKey) {
+        if (
+          reqSeq !== archivedReqSeqRef.current ||
+          activeProjectKeyRef.current !== targetProjectKey ||
+          workspaceScopeRef.current !== targetScope
+        ) {
           return;
         }
         setArchivedFlags(list);
         setArchivedLoadedFor(stateKey);
       } catch (err) {
-        if (reqSeq !== archivedReqSeqRef.current) return;
+        if (reqSeq !== archivedReqSeqRef.current || workspaceScopeRef.current !== targetScope) {
+          return;
+        }
         if (!cached) {
           setError(err instanceof Error ? err.message : 'Unable to fetch archived feature flags.');
         }
       } finally {
-        if (reqSeq === archivedReqSeqRef.current) {
+        if (reqSeq === archivedReqSeqRef.current && workspaceScopeRef.current === targetScope) {
           setLoadingArchived(false);
         }
       }
     },
-    [client, mode, region, activeProjectKey, dataVersion, pinnedEnvKeys, pinnedSignature]
+    [client, mode, region, workspaceScope, activeProjectKey, dataVersion, pinnedEnvKeys, pinnedSignature]
   );
 
   useEffect(() => {
     if (statusFilter !== 'archived' || !activeProjectKey || pinnedEnvKeys.length === 0) return;
-    const stateKey = `${activeProjectKey}|${dataVersion}|${pinnedSignature}`;
+    const stateKey = `${workspaceScope}|${activeProjectKey}|${dataVersion}|${pinnedSignature}`;
     if (archivedLoadedFor !== stateKey) {
       void loadArchivedFlags();
     }
   }, [
     statusFilter,
+    workspaceScope,
     activeProjectKey,
     dataVersion,
     pinnedEnvKeys.length,
@@ -470,6 +529,7 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
       if (!activeProjectKey) return;
       const reqSeq = ++activityReqSeqRef.current;
       const targetProjectKey = activeProjectKey;
+      const targetScope = workspaceScope;
       const cacheKey = `activity30d:${mode}:${region}:${targetProjectKey}`;
 
       const cached = !forceNetwork
@@ -488,31 +548,36 @@ export function FlagsListView({ onOpenCreateFlag }: FlagsListViewProps) {
         const data = await queryCache.fetchDeduped(cacheKey, () =>
           client.getProjectFlagActivity(targetProjectKey, 30)
         );
-        if (reqSeq !== activityReqSeqRef.current || activeProjectKeyRef.current !== targetProjectKey) {
+        if (
+          reqSeq !== activityReqSeqRef.current ||
+          activeProjectKeyRef.current !== targetProjectKey ||
+          workspaceScopeRef.current !== targetScope
+        ) {
           return;
         }
         setFlagActivityMap(data);
       } catch {
         // Non-blocking: sparkline degrades gracefully when audit history is unavailable
       } finally {
-        if (reqSeq === activityReqSeqRef.current) {
+        if (reqSeq === activityReqSeqRef.current && workspaceScopeRef.current === targetScope) {
           setActivityLoading(false);
         }
       }
     },
-    [client, mode, region, activeProjectKey]
+    [client, mode, region, workspaceScope, activeProjectKey]
   );
 
   useEffect(() => {
     if (!activeProjectKey) return;
     const prev = lastActivityVersionRef.current;
     const mutated =
+      prev.workspaceScope === workspaceScope &&
       prev.projectKey === activeProjectKey &&
       prev.dataVersion !== -1 &&
       prev.dataVersion !== dataVersion;
-    lastActivityVersionRef.current = { projectKey: activeProjectKey, dataVersion };
+    lastActivityVersionRef.current = { workspaceScope, projectKey: activeProjectKey, dataVersion };
     void loadFlagActivity(mutated);
-  }, [activeProjectKey, dataVersion, loadFlagActivity]);
+  }, [workspaceScope, activeProjectKey, dataVersion, loadFlagActivity]);
 
   const handleManualRefresh = () => {
     if (statusFilter === 'archived') {

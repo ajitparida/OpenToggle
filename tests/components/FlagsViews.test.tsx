@@ -406,4 +406,158 @@ describe('FlagDetailView', () => {
     const backBtn = screen.queryByRole('button', { name: /Back to flags|Flags/i });
     if (backBtn) fireEvent.click(backBtn);
   });
+
+  it('clears sandbox flags and loads live flags when connecting to a live account with the same project key (F-H1)', async () => {
+    resetSandboxState();
+    const { buildDefaultProviderConfig } = await import('../../src/config/providers');
+    const liveProvider = buildDefaultProviderConfig('rest-v2', 'us');
+
+    function ConnectHarness() {
+      const { connectLiveApi, mode } = useWorkspace();
+      return (
+        <div>
+          <span data-testid="workspace-mode">{mode}</span>
+          <button
+            type="button"
+            onClick={() => void connectLiveApi('api-live-token-fh1', liveProvider, 1)}
+          >
+            Connect Live Same Project Key
+          </button>
+          <FlagsListView onOpenCreateFlag={vi.fn()} />
+        </div>
+      );
+    }
+
+    const { fetchSpy } = renderWithWorkspace(<ConnectHarness />);
+
+    // 1. Wait for Sandbox flags in project "default" to render (desktop table + mobile card)
+    expect((await screen.findAllByText('Checkout v2 Express Flow')).length).toBeGreaterThan(0);
+    expect(screen.getByTestId('workspace-mode')).toHaveTextContent('sandbox');
+
+    // 2. Stub live endpoints returning the SAME project key ("default") with a completely different live flag
+    fetchSpy.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.startsWith('/api/session') && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            connected: true,
+            region: 'us',
+            provider: liveProvider,
+            rememberDays: 1,
+            expiresAt: Date.now() + 86_400_000,
+            persistentSecretConfigured: true,
+            callerIdentity: { email: 'live@acme.io' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.startsWith('/api/provider/projects')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                _id: 'live-proj-id',
+                key: 'default',
+                name: 'Live Default Project',
+                tags: [],
+                environments: {
+                  items: [
+                    {
+                      _id: 'live-env-prod',
+                      key: 'production',
+                      name: 'Production',
+                      color: '405BFF',
+                      apiKey: 'sdk-live-prod',
+                      mobileKey: 'mob-live-prod',
+                      defaultTtl: 0,
+                      critical: true,
+                      requireComments: false,
+                      confirmChanges: false,
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.startsWith('/api/provider/flags/default')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                key: 'live-billing-v3',
+                name: 'Live Billing V3',
+                description: 'Production-only live flag',
+                kind: 'boolean',
+                creationDate: Date.now(),
+                temporary: false,
+                archived: false,
+                tags: ['billing'],
+                variations: [
+                  { _id: 'lv-1', value: true, name: 'Enabled' },
+                  { _id: 'lv-2', value: false, name: 'Disabled' },
+                ],
+                environments: {
+                  production: {
+                    on: true,
+                    archived: false,
+                    lastModified: Date.now(),
+                    version: 1,
+                    offVariation: 1,
+                    fallthrough: { variation: 0 },
+                    prerequisites: [],
+                    targets: [],
+                    rules: [],
+                  },
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.startsWith('/api/provider/auditlog')) {
+        return new Response(JSON.stringify({ items: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.startsWith('/api/health')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            status: 'operational',
+            region: 'us',
+            host: 'app.launchdarkly.com',
+            endpoint: '/api/v2/caller-identity',
+            authenticated: true,
+            httpStatus: 200,
+            latencyMs: 12,
+            checkedAt: Date.now(),
+            message: 'Operational',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ connected: false, persistentSecretConfigured: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    // 3. Connect to Live Mode
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Connect Live Same Project Key' }));
+    });
+
+    // 4. Verify live flag appears and sandbox flag is completely purged
+    await waitFor(() => {
+      expect(screen.getByTestId('workspace-mode')).toHaveTextContent('live');
+      expect(screen.getAllByText('Live Billing V3').length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByText('Checkout v2 Express Flow')).not.toBeInTheDocument();
+  });
 });

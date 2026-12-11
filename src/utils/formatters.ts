@@ -133,7 +133,8 @@ export function diffFlagEnvironmentConfig(
   flag: FeatureFlag,
   original: FlagEnvironmentConfig,
   draft: FlagEnvironmentConfig,
-  isLiveMode: boolean
+  isLiveMode: boolean,
+  allFlags: FeatureFlag[] = []
 ): {
   changesSummary: string[];
   instructions: SemanticPatchInstruction[];
@@ -143,6 +144,57 @@ export function diffFlagEnvironmentConfig(
 
   const getVarId = (idx: number) => flag.variations[idx]?._id ?? flag.variations[0]?._id;
   const getVarName = (idx: number) => getVariationLabel(flag.variations[idx], idx);
+
+  const getPrerequisiteVarId = (prereqKey: string, variationIdx: number): string => {
+    const prereqFlag = allFlags.find((f) => f.key === prereqKey);
+    const variationId = prereqFlag?.variations[variationIdx]?._id;
+    if (!variationId) {
+      throw new Error(
+        `Unable to resolve variation ID for prerequisite flag "${prereqKey}" (variation index ${variationIdx}). Refresh flags and try again.`
+      );
+    }
+    return variationId;
+  };
+
+  const serializeClause = (c: {
+    contextKind?: string;
+    attribute: string;
+    op: string;
+    values: unknown[];
+    negate: boolean;
+  }) => ({
+    contextKind: c.contextKind || 'user',
+    attribute: c.attribute,
+    op: c.op,
+    values: c.values,
+    negate: c.negate,
+  });
+
+  const buildRuleTargetFields = (r: {
+    variation?: number;
+    rollout?: {
+      bucketBy?: string;
+      contextKind?: string;
+      variations: Array<{ variation: number; weight: number }>;
+    };
+  }): Record<string, unknown> => {
+    if (r.variation !== undefined) {
+      return { variationId: getVarId(r.variation) };
+    }
+    if (r.rollout) {
+      const weights: Record<string, number> = {};
+      for (const wv of r.rollout.variations) {
+        const vId = getVarId(wv.variation);
+        if (vId) weights[vId] = wv.weight;
+      }
+      return {
+        rolloutWeights: weights,
+        rolloutBucketBy: r.rollout.bucketBy || 'key',
+        rolloutContextKind: r.rollout.contextKind || 'user',
+      };
+    }
+    return {};
+  };
 
   if (original.on !== draft.on) {
     changesSummary.push(draft.on ? 'Turn targeting ON' : 'Turn targeting OFF');
@@ -192,7 +244,7 @@ export function diffFlagEnvironmentConfig(
         instructions.push({
           kind: 'addPrerequisite',
           key: p.key,
-          variationId: getVarId(p.variation),
+          variationId: getPrerequisiteVarId(p.key, p.variation),
         });
       }
     } else {
@@ -232,36 +284,134 @@ export function diffFlagEnvironmentConfig(
   if (JSON.stringify(original.rules || []) !== JSON.stringify(draft.rules || [])) {
     changesSummary.push(`Updated custom targeting rules (${draft.rules.length} rule${draft.rules.length === 1 ? '' : 's'})`);
     if (isLiveMode) {
-      for (const r of original.rules || []) {
-        if (r._id) {
+      const origRules = original.rules || [];
+      const draftRules = draft.rules || [];
+      const origById = new Map(origRules.filter((r) => Boolean(r._id)).map((r) => [r._id, r]));
+      const draftIds = new Set(draftRules.map((r) => r._id).filter(Boolean));
+      const survivingIds = new Set<string>();
+
+      // 1. Remove only rules that were actually deleted
+      for (const r of origRules) {
+        if (r._id && !draftIds.has(r._id)) {
           instructions.push({ kind: 'removeRule', ruleId: r._id });
         }
       }
-      for (const r of draft.rules || []) {
-        const base: SemanticPatchInstruction = {
-          kind: 'addRule',
-          description: r.description || '',
-          clauses: r.clauses.map((c) => ({
-            contextKind: c.contextKind || 'user',
-            attribute: c.attribute,
-            op: c.op,
-            values: c.values,
-            negate: c.negate,
-          })),
-        };
-        if (r.variation !== undefined) {
-          base.variationId = getVarId(r.variation);
-        } else if (r.rollout) {
-          const weights: Record<string, number> = {};
-          for (const wv of r.rollout.variations) {
-            const vId = getVarId(wv.variation);
-            if (vId) weights[vId] = wv.weight;
-          }
-          base.rolloutWeights = weights;
-          base.rolloutBucketBy = r.rollout.bucketBy || 'key';
-          base.rolloutContextKind = r.rollout.contextKind || 'user';
+
+      // 2. Update modified existing rules in-place (preserving _id) and add only new rules
+      for (const r of draftRules) {
+        const origRule = r._id ? origById.get(r._id) : undefined;
+        if (!origRule) {
+          instructions.push({
+            kind: 'addRule',
+            description: r.description || '',
+            clauses: r.clauses.map(serializeClause),
+            ...buildRuleTargetFields(r),
+          });
+          continue;
         }
-        instructions.push(base);
+
+        const clausesChanged =
+          JSON.stringify(origRule.clauses.map(serializeClause)) !==
+          JSON.stringify(r.clauses.map(serializeClause));
+        const allOrigClausesHaveIds = origRule.clauses.every((c) => Boolean(c._id));
+
+        if (clausesChanged && !allOrigClausesHaveIds) {
+          // Legacy rule without clause IDs: replace only this specific rule without disturbing others
+          instructions.push({ kind: 'removeRule', ruleId: origRule._id });
+          instructions.push({
+            kind: 'addRule',
+            description: r.description || '',
+            clauses: r.clauses.map(serializeClause),
+            ...buildRuleTargetFields(r),
+          });
+          continue;
+        }
+
+        survivingIds.add(origRule._id);
+
+        if ((origRule.description || '') !== (r.description || '')) {
+          instructions.push({
+            kind: 'updateRuleDescription',
+            ruleId: origRule._id,
+            description: r.description || '',
+          });
+        }
+
+        if (clausesChanged) {
+          const origClauseById = new Map(
+            origRule.clauses.filter((c) => Boolean(c._id)).map((c) => [c._id as string, c])
+          );
+          const draftClauseIds = new Set(r.clauses.map((c) => c._id).filter(Boolean) as string[]);
+
+          const removedClauseIds = origRule.clauses
+            .map((c) => c._id)
+            .filter((id): id is string => typeof id === 'string' && id.length > 0 && !draftClauseIds.has(id));
+          if (removedClauseIds.length > 0) {
+            instructions.push({
+              kind: 'removeClauses',
+              ruleId: origRule._id,
+              clauseIds: removedClauseIds,
+            });
+          }
+
+          const addedClauses: Array<ReturnType<typeof serializeClause>> = [];
+          for (const draftClause of r.clauses) {
+            const existingClause = draftClause._id ? origClauseById.get(draftClause._id) : undefined;
+            if (!existingClause) {
+              addedClauses.push(serializeClause(draftClause));
+            } else if (
+              JSON.stringify(serializeClause(existingClause)) !==
+              JSON.stringify(serializeClause(draftClause))
+            ) {
+              instructions.push({
+                kind: 'updateClause',
+                ruleId: origRule._id,
+                clauseId: existingClause._id,
+                clause: serializeClause(draftClause),
+              });
+            }
+          }
+          if (addedClauses.length > 0) {
+            instructions.push({
+              kind: 'addClauses',
+              ruleId: origRule._id,
+              clauses: addedClauses,
+            });
+          }
+        }
+
+        const origTarget = JSON.stringify({
+          variation: origRule.variation,
+          rollout: origRule.rollout,
+        });
+        const draftTarget = JSON.stringify({
+          variation: r.variation,
+          rollout: r.rollout,
+        });
+        if (origTarget !== draftTarget) {
+          instructions.push({
+            kind: 'updateRuleVariationOrRollout',
+            ruleId: origRule._id,
+            ...buildRuleTargetFields(r),
+          });
+        }
+      }
+
+      // 3. Reorder surviving rules only if their relative order changed
+      const origSurvivingOrder = origRules
+        .map((r) => r._id)
+        .filter((id): id is string => typeof id === 'string' && survivingIds.has(id));
+      const draftSurvivingOrder = draftRules
+        .map((r) => r._id)
+        .filter((id): id is string => typeof id === 'string' && survivingIds.has(id));
+      if (
+        origSurvivingOrder.length > 1 &&
+        JSON.stringify(origSurvivingOrder) !== JSON.stringify(draftSurvivingOrder)
+      ) {
+        instructions.push({
+          kind: 'reorderRules',
+          ruleIds: draftSurvivingOrder,
+        });
       }
     } else {
       instructions.push({ kind: 'replaceRules', rules: draft.rules });

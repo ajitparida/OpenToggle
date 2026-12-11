@@ -21,9 +21,11 @@ import {
   isAllowedProviderPath,
   isEmbeddedPreviewRequest,
   isHttpsRequest,
+  isSealedTokenFallbackAllowed,
   isUnsafeProxyPath,
   readRawRequestBody,
   readSessionFromRequest,
+  revokeSession,
   sanitizeErrorMessage,
   sanitizeRetryAfterHeader,
   sealSession,
@@ -92,6 +94,7 @@ export async function handleProviderProxyRequest(
 
   const isHttps = isHttpsRequest(req);
   const isEmbedded = isEmbeddedPreviewRequest(req);
+  const allowTokenFallback = isSealedTokenFallbackAllowed(req);
 
   try {
     const method = (req.method || 'GET').toUpperCase();
@@ -122,19 +125,25 @@ export async function handleProviderProxyRequest(
 
     // Strictly require a decrypted server-sealed HttpOnly session cookie
     const readResult = readSessionFromRequest(req);
-    const { session, hadCookie, ephemeralMismatch } = readResult;
+    const { session, hadCookie, ephemeralMismatch, revoked } = readResult;
 
     if (!session) {
-      if (hadCookie) {
+      if (hadCookie || revoked) {
         res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
       }
       sendJson(res, 401, {
-        code: ephemeralMismatch ? 'session_secret_missing' : 'unauthorized',
-        message: ephemeralMismatch
-          ? 'Session cookie could not be decrypted because SESSION_SECRET is not set on this server. Add a 32+ character SESSION_SECRET environment variable and redeploy.'
-          : hadCookie
-            ? 'Your saved provider session has expired. Please reconnect your API key.'
-            : 'Missing or invalid provider API session. Please connect your API key.',
+        code: revoked
+          ? 'session_revoked'
+          : ephemeralMismatch
+            ? 'session_secret_missing'
+            : 'unauthorized',
+        message: revoked
+          ? 'Your saved provider session was revoked. Please reconnect your API key.'
+          : ephemeralMismatch
+            ? 'Session cookie could not be decrypted because SESSION_SECRET is not set on this server. Add a 32+ character SESSION_SECRET environment variable and redeploy.'
+            : hadCookie
+              ? 'Your saved provider session has expired. Please reconnect your API key.'
+              : 'Missing or invalid provider API session. Please connect your API key.',
       });
       return;
     }
@@ -308,8 +317,11 @@ export async function handleProviderProxyRequest(
       return;
     }
 
-    // ONLY 401 clears the session cookie; 403 and 429 preserve it
+    // ONLY 401 revokes & clears the session cookie; 403 and 429 preserve it
     if (upstreamRes.status === 401) {
+      if (session) {
+        revokeSession(session, readResult.sealedToken);
+      }
       if (hadCookie || session) {
         res.setHeader('Set-Cookie', buildClearSessionCookieHeaders(isHttps, isEmbedded));
       }
@@ -321,7 +333,7 @@ export async function handleProviderProxyRequest(
         buildSetSessionCookieHeader(refreshedSealed, refreshedPayload, isHttps, isEmbedded)
       );
       res.setHeader(SESSION_EXPIRES_AT_HEADER, String(computeEffectiveExpiry(refreshedPayload)));
-      if (isEmbedded) {
+      if (allowTokenFallback) {
         res.setHeader(SESSION_REFRESH_HEADER, refreshedSealed);
       }
     }

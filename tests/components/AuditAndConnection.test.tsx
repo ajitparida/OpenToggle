@@ -176,6 +176,12 @@ describe('ConnectionModal', () => {
 
     expect(await screen.findByRole('dialog')).toBeInTheDocument();
 
+    // Selecting an experimental preset (Flagsmith) shows honest REST v2 compatibility note (H1)
+    fireEvent.click(screen.getByRole('button', { name: /Flagsmith/i }));
+    expect(
+      screen.getByText(/Experimental preset: OpenToggle flag CRUD, targeting rules, and semantic patches use LaunchDarkly REST API v2/i)
+    ).toBeInTheDocument();
+
     // Switch provider preset to Custom and validate non-HTTPS URL rejection
     fireEvent.click(screen.getByRole('button', { name: /Custom/i }));
     const baseUrlInput = screen.getByLabelText(/API Base URL/i);
