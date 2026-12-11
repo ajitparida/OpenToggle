@@ -55,8 +55,16 @@ A React + Express + Vercel Serverless feature toggle management console supporti
 - **Strict Provider Validation, Path Allowlist & Header Pinning**: `validateProviderConfigInput` explicitly rejects unknown provider IDs and invalid authentication headers/schemes instead of silently falling back. `/api/provider/*` (and backwards-compatible `/api/ld/*`) only permits allowed feature flag management API routes, rejects path traversal, single-dot segments, and encoded URL tricks, re-validates the post-normalization URL path, clamps query parameters (`segments <= 50`, `auditlog <= 20`), and binds upstream host resolution strictly to the server-sealed session.
 - **Zero Token Broadcast**: `BroadcastChannel` (`ft_console_session_sync`) synchronizes session metadata and disconnect events across tabs without ever broadcasting `sealedSession` tokens; sibling tabs authenticate via the shared `HttpOnly` cookie jar.
 - **Rate Limiting & Payload Caps**: Sliding-window per-IP rate limits with bounded IP map pruning protect `POST /api/session`, `PATCH /api/session`, and `/api/provider/*` (returning `429` + `Retry-After`). Request JSON bodies are capped at `2MB` (`413`) and upstream proxy responses are streamed with a strict `10MB` cap (`502`).
-- **Security Headers & Credential-Free Logs**: Responses enforce `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, `Cache-Control: no-store, private` on `/api/*`, plus production `Strict-Transport-Security`, `X-Frame-Options: DENY`, and a strict `Content-Security-Policy`. `Authorization`, `X-API-Key`, `Cookie`, and session headers are never logged; error messages are sanitized against credential patterns and non-JSON HTML upstream errors are safely formatted.
+- **Security Headers & Credential-Free Logs**: Express (`server.ts`) and Vercel (`vercel.ts`) share `api/_lib/securityHeaders.ts` to enforce `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, `Cache-Control: no-store, private` on `/api/*`, production `Strict-Transport-Security`, and a strict `Content-Security-Policy`. Framing is **denied by default** (`X-Frame-Options: DENY` and `frame-ancestors 'none'`). `Authorization`, `X-API-Key`, `Cookie`, and session headers are never logged; error messages are sanitized against credential patterns and non-JSON HTML upstream errors are safely formatted.
 - **Distinct Status Handling**: Only **`401 Unauthorized`** clears the session cookie and forces disconnect. **`403 Forbidden`** (insufficient permissions) and **`429 Too Many Requests`** (rate limited) preserve the active session and surface clear feedback.
+
+### Deployment-Aware Framing Policy (Vercel & Express)
+
+Both Express (`server.ts`) and Vercel (`vercel.ts`, which replaces a static `vercel.json` so headers are evaluated at deploy/build time) use the same shared policy in `api/_lib/securityHeaders.ts`:
+
+- **Default (Framing Denied)**: When `ALLOW_EMBEDDED_IFRAME` is unset or `false`, all routes emit `X-Frame-Options: DENY` and `Content-Security-Policy: ...; frame-ancestors 'none'`.
+- **Trusted Embedded Iframes**: To allow embedding inside specific HTTPS parent applications, set **both** `ALLOW_EMBEDDED_IFRAME=true` **and** `ALLOWED_FRAME_ANCESTORS=https://portal.example.com` (comma- or space-separated explicit `https://` origins; no wildcards, paths, or `http://`). On **Vercel**, configure both variables in **Project Settings → Environment Variables** and **redeploy** so `vercel.ts` generates `Content-Security-Policy: ...; frame-ancestors 'self' https://portal.example.com` (omitting `X-Frame-Options` while keeping every other CSP directive intact).
+- **Fail-Closed Safety**: Setting `ALLOW_EMBEDDED_IFRAME=true` without `ALLOWED_FRAME_ANCESTORS`—or supplying any invalid, wildcard, or non-HTTPS entry—keeps framing strictly denied (`X-Frame-Options: DENY` and `frame-ancestors 'none'`). (AI Studio preview runtimes automatically permit HTTPS preview framing without opening production deployments.)
 
 ### Environment Variables
 
@@ -69,7 +77,8 @@ See `.env.example` for all supported variables:
 | `SESSION_SECRET_PREVIOUS` | Optional | Previous secret accepted during zero-downtime key rotation (auto re-seals under primary key). |
 | `SESSION_SECRET_PREVIOUS_KID` | Optional | Optional key identifier for `SESSION_SECRET_PREVIOUS`. |
 | `TRUST_PROXY` | Optional | Set to `true` **only** when self-hosting behind a trusted reverse proxy (nginx, ALB, Caddy) that rewrites `X-Forwarded-Proto` and `X-Forwarded-For`. |
-| `ALLOW_EMBEDDED_IFRAME` | Optional | Set to `true` only if intentionally embedding production builds in a cross-site iframe. |
+| `ALLOW_EMBEDDED_IFRAME` | Optional | Set to `true` (paired with `ALLOWED_FRAME_ANCESTORS`) only if intentionally embedding production builds in trusted cross-site HTTPS iframes. |
+| `ALLOWED_FRAME_ANCESTORS` | Optional | Comma- or space-separated list of explicit trusted `https://` parent origins for CSP `frame-ancestors` (required when `ALLOW_EMBEDDED_IFRAME=true` on Express & Vercel; redeploy Vercel after changes). |
 | `FLAG_API_US_BASE_URL` / `FLAG_API_EU_BASE_URL` | Optional | Server-side HTTPS default base URL overrides for US/EU REST v2 presets. |
 | `VITE_FLAG_API_US_URL` / `VITE_FLAG_API_EU_URL` | Optional | Client-side HTTPS default base URL overrides for US/EU REST v2 presets. |
 
@@ -119,9 +128,11 @@ The repository includes a full-stack automated test suite built with **Vitest**,
 - `api/_lib/providers.ts` — Server-side provider presets, HTTPS/DNS SSRF validator, upstream response size limiter, HTML error sanitizer, and auth header builder.
 - `api/_lib/sessionCrypto.ts` — Shared HKDF-SHA256 / AES-256-GCM session engine, key rotation, CSRF/same-origin checker, rate limiter, path allowlist, query clamping, and `/api/session` handler.
 - `api/_lib/healthCheck.ts` — Provider-aware connectivity and latency health probe handler.
+- `api/_lib/securityHeaders.ts` — Shared production security header builder and strict `ALLOWED_FRAME_ANCESTORS` parser used by both Express (`server.ts`) and Vercel (`vercel.ts`).
 - `api/_lib/proxyHandler.ts` — Shared hardened provider REST API proxy logic used identically by Express and Vercel Serverless.
 - `api/proxy.ts` — Unified Vercel Serverless entrypoint routing `/api/session`, `/api/health`, `/api/provider/*`, and legacy `/api/ld/*`.
-- `server.ts` — Express 4 server with security headers, `/api/session`, `/api/health`, `/api/provider/*`, legacy `/api/ld/*`, JSON error handling, and Vite middleware (dev) / `dist/` static hosting (prod).
+- `vercel.ts` — Programmatic Vercel configuration generating deployment-aware CDN security headers, `/api/*` `no-store` headers, and API/SPA rewrites.
+- `server.ts` — Express 4 server with shared security headers, `/api/session`, `/api/health`, `/api/provider/*`, legacy `/api/ld/*`, JSON error handling, and Vite middleware (dev) / `dist/` static hosting (prod).
 - `src/config/providers.ts` — Client-side provider preset registry and auth configuration options.
 - `src/context/ToastContext.tsx` — Dedicated toast notification provider and action hooks.
 - `src/context/WorkspaceContext.tsx` — Global mode (sandbox/live), active provider configuration, session lifecycle, `BroadcastChannel` tab sync, API health monitoring, project/environment state, per-project pinned environments, keyboard shortcuts, command palette, and review-and-save modal state.

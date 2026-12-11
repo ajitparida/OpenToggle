@@ -6,6 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { handleHealthCheckRequest } from './api/_lib/healthCheck.js';
 import { handleProviderProxyRequest } from './api/_lib/proxyHandler.js';
 import {
+  BASE_SECURITY_HEADERS,
+  buildProductionSecurityHeaders,
+  resolveFramingPolicy,
+} from './api/_lib/securityHeaders.js';
+import {
   handleSessionRequest,
   isAiStudioPreviewRuntime,
   isHttpsRequest,
@@ -28,22 +33,18 @@ async function createServer() {
 
   app.disable('x-powered-by');
   app.use((req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-
     if (IS_PROD) {
-      if (isHttpsRequest(req)) {
-        res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
+      const headers = buildProductionSecurityHeaders({
+        isHttps: isHttpsRequest(req),
+        isAiStudioPreview: isAiStudioPreviewRuntime(),
+        env: process.env,
+      });
+      for (const header of headers) {
+        res.setHeader(header.key, header.value);
       }
-      const baseCsp =
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'";
-      if (!isAiStudioPreviewRuntime() && process.env.ALLOW_EMBEDDED_IFRAME !== 'true') {
-        res.setHeader('X-Frame-Options', 'DENY');
-        res.setHeader('Content-Security-Policy', `${baseCsp}; frame-ancestors 'none'`);
-      } else {
-        res.setHeader('Content-Security-Policy', baseCsp);
+    } else {
+      for (const header of BASE_SECURITY_HEADERS) {
+        res.setHeader(header.key, header.value);
       }
     }
     next();
@@ -134,6 +135,17 @@ async function createServer() {
       '[Feature Toggle Console] WARNING: SESSION_SECRET is not set (or shorter than 16 characters). ' +
         'Sessions are using an ephemeral key and will be invalidated on restart or across instances.'
     );
+  }
+
+  if (IS_PROD && process.env.ALLOW_EMBEDDED_IFRAME === 'true' && !isAiStudioPreviewRuntime()) {
+    const framing = resolveFramingPolicy({ isAiStudioPreview: false, env: process.env });
+    if (framing.mode === 'deny') {
+      console.warn(
+        '[Feature Toggle Console] WARNING: ALLOW_EMBEDDED_IFRAME=true is set, but framing remains ' +
+          `DENIED (${framing.reason}). Set ALLOWED_FRAME_ANCESTORS to a comma-separated list of ` +
+          'trusted HTTPS origins (e.g. https://portal.example.com) to allow embedding.'
+      );
+    }
   }
 
   app.listen(PORT, '0.0.0.0', () => {

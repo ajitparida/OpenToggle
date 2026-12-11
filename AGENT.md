@@ -5,7 +5,7 @@ Engineering guidelines, security invariants, and testing standards for this repo
 ## Runtime & Stack
 
 - **Frontend**: React 19 + TypeScript + Vite 8 + Tailwind CSS v4 (`@import "tailwindcss";` in `src/index.css`) + `lucide-react`.
-- **Backend**: Express 4 (`server.ts`) running on port `3000` via `tsx server.ts` in dev and `node server.ts` in production (requires **Node.js `>=22.18.0`** declared in `package.json` `engines.node` for native TypeScript support), plus a unified Vercel Serverless Function entrypoint (`api/proxy.ts`) backed by `api/_lib/{providers,sessionCrypto,healthCheck,proxyHandler}.ts`. `vercel.json` rewrites `/api/session`, `/api/health`, `/api/provider/*`, and legacy `/api/ld/*` through `api/proxy.ts` so all endpoints share one function instance.
+- **Backend**: Express 4 (`server.ts`) running on port `3000` via `tsx server.ts` in dev and `node server.ts` in production (requires **Node.js `>=22.18.0`** declared in `package.json` `engines.node` for native TypeScript support), plus a unified Vercel Serverless Function entrypoint (`api/proxy.ts`) backed by `api/_lib/{providers,sessionCrypto,healthCheck,proxyHandler,securityHeaders}.ts`. `vercel.ts` (programmatic Vercel config, replacing static `vercel.json`) rewrites `/api/session`, `/api/health`, `/api/provider/*`, and legacy `/api/ld/*` through `api/proxy.ts` and generates deployment-aware CDN security headers from `api/_lib/securityHeaders.ts`.
 - **ESM Compatibility (Vercel-Critical)**: Because `package.json` declares `"type": "module"`, all relative imports inside `api/` and `server.ts` MUST keep explicit `.js` extensions (e.g. `from './_lib/sessionCrypto.js'`) so Node.js ESM on Vercel never fails with `ERR_MODULE_NOT_FOUND` (`FUNCTION_INVOCATION_FAILED`).
 - **Verification**: Always run `npm run lint` (`tsc --noEmit`), `npm run build` (`vite build`), and `npm run test:coverage` (Vitest + tiered V8 coverage thresholds) after code changes.
 
@@ -35,7 +35,7 @@ Engineering guidelines, security invariants, and testing standards for this repo
    - Enforce payload size limits: `2MB` Express JSON request limit (`413`) and `10MB` streaming upstream response cap (`MAX_PROXY_RESPONSE_BYTES` via `readResponseTextWithLimit` -> `502`).
    - Keep `Authorization`, `X-API-Key`, `Cookie`, and raw tokens strictly out of logs and error messages (`sanitizeErrorMessage`), and convert non-JSON HTML upstream error pages into clean JSON errors (`formatUpstreamNonJsonError`).
    - **401 / 403 / 429 Separation**: ONLY `401` clears the session cookie and forces disconnect. Never clear cookies on `403` (insufficient permissions) or `429` (rate limit).
-   - Keep security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, production `HSTS`, `X-Frame-Options: DENY`, and `CSP`) synchronized between `server.ts` and `vercel.json`.
+   - Keep security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, production `HSTS`, and fail-closed `X-Frame-Options` / `CSP frame-ancestors`) synchronized between `server.ts` and `vercel.ts` via `api/_lib/securityHeaders.ts`. Production iframe embedding MUST remain denied by default and only allow explicitly validated `https://` origins from `ALLOWED_FRAME_ANCESTORS` when `ALLOW_EMBEDDED_IFRAME=true`.
 
 4. **Pinned Environment Persistence**
    - Managed centrally via `src/utils/pinnedEnvsStorage.ts` and `WorkspaceContext.tsx`.
