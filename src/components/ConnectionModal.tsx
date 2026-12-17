@@ -929,15 +929,23 @@ const value = client.getBooleanValue('your-flag-key', false);`;
                 </div>
               )}
 
-              <div className="flex items-start gap-2 text-[11px] text-slate-500 dark:text-slate-400 pt-1">
-                <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-                <span>
-                  Encrypted server-side with AES-256-GCM (HKDF-SHA256) inside a{' '}
-                  <code className="font-mono">__Secure-</code>{' '}
-                  <code className="font-mono">HttpOnly</code> cookie with a 7-day idle timeout and
-                  30-day hard cap — never stored in <code className="font-mono">localStorage</code>{' '}
-                  or readable by scripts.
-                </span>
+              <div className="space-y-1.5 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                <div className="flex items-start gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                  <span>
+                    Encrypted server-side with AES-256-GCM (HKDF-SHA256) inside a{' '}
+                    <code className="font-mono">__Secure-</code>{' '}
+                    <code className="font-mono">HttpOnly</code> cookie with a 7-day idle timeout and
+                    30-day hard cap — never stored in <code className="font-mono">localStorage</code>,
+                    databases, or analytics, and relayed only to your chosen HTTPS provider.
+                  </span>
+                </div>
+                <p className="pl-6 leading-snug text-[10.5px] text-slate-500 dark:text-slate-400">
+                  Connect only personal or authorized service API keys permitted by your organization
+                  and provider Terms of Service (do not share personal named-user keys across users).
+                  Independent REST client — not affiliated with or endorsed by LaunchDarkly or listed
+                  providers.
+                </p>
               </div>
 
               <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">

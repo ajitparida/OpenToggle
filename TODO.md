@@ -8,6 +8,7 @@ Planned optimizations and enhancements deferred for a future iteration.
 
 **Target usage model:** ~100 users sharing one read-only LaunchDarkly API key, plus individual personal read/write API keys for users making changes.
 
+- [ ] **Authorized Service Token (ToS compliance)**: Use an officially supported, org-authorized **Service Token** with a read-only (`reader`) role rather than a named user's personal API key to comply with provider seat-licensing Terms of Service and preserve accountability.
 - [ ] **Server-managed shared read-only token**: Configure a server-only environment variable (e.g., `SHARED_READ_API_TOKEN`) so the shared read-only key is never distributed to users or exposed to browser code.
 - [ ] **Read-only enforcement in the proxy**: Tag shared-read sessions as `accessMode: 'read-only'` and reject non-`GET`/`HEAD` requests (`POST`, `PATCH`, `PUT`, `DELETE`) with `403` at the proxy layer.
 - [ ] **Read-only UI state**: Display a clear **Read-Only** workspace badge and disable/hide mutating controls (flag toggles, rule edits, create/archive/delete, project/environment/segment writes) when connected via the shared read-only session.

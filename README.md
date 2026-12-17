@@ -149,3 +149,10 @@ The repository includes a full-stack automated test suite built with **Vitest**,
 ## Roadmap / Deferred Optimizations
 
 See [`TODO.md`](./TODO.md) for planned follow-up work, including server-managed shared read-only sessions with personal write-key elevation, public-deployment access gating, shared-read response caching, and distributed revocation/rate-limit storage for multi-instance serverless deployments.
+
+## Legal, Compliance & Trademark Notice
+
+- **Lawful BYO API Key Use**: Users authenticate with their own authorized personal or service API keys over HTTPS. Credentials are sealed solely inside an `HttpOnly` AES-256-GCM session cookie for proxying requests to the user's selected flag provider and are never stored in a database, shared across users, logged, or sent to third-party analytics or AI services.
+- **Provider Terms of Service**: Only connect API tokens permitted by your organization and provider agreement. Do not share individual named-user API keys across multiple team members; if deploying a shared read-only mode in the future (`TODO.md`), use an authorized Service Token behind company authentication.
+- **Privacy & Cookies**: Sets only strictly necessary authentication cookies (`__Secure-ft_console_session`) and minimal UI preference keys (`ft_pinned_envs`). Provider context/audit data remains ephemeral in memory and is never persisted server-side.
+- **Trademark & Non-Affiliation**: Feature Toggle Console (OpenToggle) is an independent third-party REST API client and is not affiliated with, endorsed by, or sponsored by LaunchDarkly, Flagsmith, Unleash, GrowthBook, or Harness / Split. Product names are trademarks of their respective owners and are used solely to identify compatible API presets.

@@ -26,27 +26,13 @@ import { sandboxEngine } from './sandboxEngine';
 
 const CLIENT_CSRF_HEADER = 'X-Requested-With';
 const CLIENT_CSRF_VALUE = 'ft-console';
-const CLIENT_CONTEXT_HEADER = 'X-FT-Context';
 const SEALED_SESSION_HEADER = 'X-FT-Session';
 const SEMANTIC_PATCH_CONTENT_TYPE = 'application/json; domain-model=launchdarkly.semanticpatch';
 
-function isRunningInIframe(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.self !== window.top;
-  } catch {
-    return true;
-  }
-}
-
 function buildBaseClientHeaders(): Record<string, string> {
-  const headers: Record<string, string> = {
+  return {
     [CLIENT_CSRF_HEADER]: CLIENT_CSRF_VALUE,
   };
-  if (isRunningInIframe()) {
-    headers[CLIENT_CONTEXT_HEADER] = 'embedded';
-  }
-  return headers;
 }
 
 function looksLikeHtml(text: string): boolean {
